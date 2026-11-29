@@ -756,7 +756,7 @@ class RCA:
 
     def _stage3(self):
         T = self.test
-        adopted = list(T.index[T.판정 == "채택"]) if len(T) else []
+        adopted = list(T.index[T.판정 == "채택"])
         rc_cand = [rc for rc in RC if any(HYP.loc[h, "RC"] == rc for h in adopted)]
         rep = {}
         for rc in rc_cand:
@@ -867,7 +867,7 @@ class RCA:
 
     def show_trace(self):
         nb = representative_normal_batch(self.ref)
-        fig, axes = plt.subplots(4, 1, figsize=(13, 9.5), sharex=True)
+        _, axes = plt.subplots(4, 1, figsize=(13, 9.5), sharex=True)
         for b, color, name in [(self.batch, C_LOW, f"배치 {self.batch} (대상)"), (nb, C_NORMAL, f"배치 {nb} (대표 정상)")]:
             t = self.raw[self.raw.batch == b].reset_index(drop=True)
             h = t.index * SAMPLE_SEC / 3600
@@ -1035,7 +1035,7 @@ class RCA:
         n = len(self.observed)
         cols = 3
         rows_ = int(np.ceil(n / cols))
-        fig, axes = plt.subplots(rows_, cols, figsize=(15, 4.1 * rows_), squeeze=False)
+        _, axes = plt.subplots(rows_, cols, figsize=(15, 4.1 * rows_), squeeze=False)
         for ax in axes.flat[n:]:
             ax.set_visible(False)
         for ax, hid in zip(axes.flat, self.observed):
@@ -1279,7 +1279,7 @@ class RCA:
     def summary(self) -> dict:
         return {"제품": self.code, "배치": self.batch, "수율(%)": round(self.E["yield_pct"], 2), "판정": self.yield_status,
                 "추적 가능": f"{self.E['trace']:.0%}", "관찰 가설": len(self.observed),
-                "채택 가설": ", ".join(self.test.index[self.test.판정 == "채택"]) if len(self.test) else "",
+                "채택 가설": ", ".join(self.test.index[self.test.판정 == "채택"]),
                 "채택 근본원인": " / ".join(f"{tag} {rc}" for rc, tag in self.R_TAG.items()) or "없음",
                 "보류": ", ".join(self.held) or "—"}
 

@@ -2,16 +2,30 @@
 
 import hashlib
 import json
+import os
 import re
 from functools import lru_cache
+from heapq import nlargest
 from itertools import groupby, pairwise
+from operator import itemgetter
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 
 ROOT = Path(__file__).resolve().parents[1]
 KGMP = ROOT / "data/KGMP/의약품 제조 및 품질관리에 관한 규정(식품의약품안전처고시)(제2024-87호)(20241230).pdf"
-CORPUS = ROOT / ".cache/capa-kordoc-v3.json"
-BUILD_COMMAND = "uv run --link-mode copy --script scripts/build_kordoc_corpus.py --iterations 1"
+CORPUS = ROOT / ".cache/capa-kordoc-v4.json"
+BUILD_COMMAND = "uv run --link-mode copy --script scripts/build_kordoc_corpus.py"
+MODEL_ID = "intfloat/multilingual-e5-small"
+MODEL_REVISION = "614241f622f53c4eeff9890bdc4f31cfecc418b3"
+PASSAGE_PREFIX = "passage: "
+SECTION_NUMBER = r"(?P<number>\d+(?:\.\d+)*)\.?\s+"
+_NUMBERED_TITLE = re.compile(SECTION_NUMBER + r"(?P<label>.+)")
+_COMMON_TITLES = {"범위", "적용범위", "적용 범위", "목적", "원칙", "개요", "용어", "일반사항", "일반 사항"}
+_REQUIREMENT = re.compile(
+    r"[.!?]$|(?:다|세요| 것|필수|금지|엄수|요망|해야 함|하여야 함)$|"
+    r"경우|이상|이하|초과|미만|매일|매주|마다|\d+\s*(?:회|분|시간|일|개월)"
+)
 
 
 def source_files():
@@ -26,116 +40,259 @@ def fingerprints(paths):
             for path in paths}
 
 
+def _clause_level(chunk):
+    text = chunk["text"]
+    # 표 행과 쪽 경계에서 종결음절인지 불명확한 '다.'는 상위 항목이 될 수 없다.
+    if "\n" in text or chunk.get("ambiguous_list_marker"):
+        return None
+    if re.match(r"^제\d+조(?:의\d+)?\(", text):
+        return 0
+    if number := re.match(SECTION_NUMBER, text):
+        # 본문의 '1.'은 호이고 별표의 '5.4'는 '5.'의 하위 절이다.
+        return 1 + number["number"].count(".") if chunk["scope"] else 2
+    if re.match(r"^[①-⑳]", text):
+        return 8 if chunk["scope"] else 1
+    for pattern, level in ((r"^[가-힣]\.\s", 9), (r"^\d+\)\s", 10), (r"^[가-힣]\)\s", 11)):
+        if re.match(pattern, text):
+            return level
+    return None
+
+
+def kgmp_clause_context(section):
+    """본문의 조·항·호·목과 별표의 절 번호에 따라 상위 구절과 출처를 보존한다."""
+    parents = {}
+    for chunk in section:
+        level = _clause_level(chunk)
+        if level is not None:
+            parents = {depth: item for depth, item in parents.items() if depth < level}
+        yield dict(chunk, clause_context=list(parents.values()))
+        if level is None:
+            continue
+        parent = {key: chunk[key] for key in ("id", "text", "location", "warning") if key in chunk}
+        parents[level] = parent
+        if level == 0 and not chunk["scope"]:
+            # 조 제목과 첫 항이 같은 구절이면 다음 항에도 남을 제목만 따로 둔다.
+            parts = re.split(r"(?<=\))\s*(?=[①-⑳])", chunk["text"], maxsplit=1)
+            if len(parts) == 2:
+                parent["text"] = parts[0]
+                parents[1] = dict(parent, text=parts[1])
+
+
+def _is_section_title(text, heading, appendix_title):
+    numbered = _NUMBERED_TITLE.fullmatch(text)
+    label = numbered["label"] if numbered else text
+    if label in _COMMON_TITLES or text == appendix_title:
+        return True
+    # 번호가 있는 제목에도 지시·조건·수치가 있으면 인용할 수 있다.
+    return numbered is not None and heading == text and not _REQUIREMENT.search(label)
+
+
 def search_passages(chunks):
     """절 이름은 본문의 검색 문맥으로 넘기고 문장 ID는 원래 값을 유지한다."""
-    for _, section in groupby(chunks, key=lambda c: (c["source"], c["scope"])):
+    for (kind, _, scope), section in groupby(chunks, key=itemgetter("kind", "source", "scope")):
+        if kind != "KGMP":
+            yield from section
+            continue
         title = previous_heading = ""
-        for chunk in section:
+        appendix_title = scope.partition("] ")[2]
+        for chunk in kgmp_clause_context(section):
             heading, text = chunk["heading"], chunk["text"]
             if heading and heading != previous_heading:
                 title = ""
             previous_heading = heading
-            if chunk["kind"] == "KGMP":
-                # '1) ...' 목록 항목과 요구사항을 포함하는 헤딩도 인용할 수 있다.
-                numbered = re.fullmatch(r"\d+(?:\.\d+)*\.?\s+(.+)", text)
-                label = numbered[1] if numbered else text
-                common_title = label in {"범위", "적용범위", "적용 범위", "목적", "원칙", "개요", "용어", "일반사항", "일반 사항"}
-                appendix_title = chunk["scope"].partition("] ")[2]
-                # 고시의 절 번호와 파서의 헤딩 표시가 일치해도, 지시·조건·수치가 담기면 인용 후보로 둔다.
-                nominal_heading = numbered and heading == text and not re.search(
-                    r"[.!?]$|(?:다|세요| 것|필수|금지|엄수|요망|해야 함|하여야 함)$|"
-                    r"경우|이상|이하|초과|미만|매일|매주|마다|\d+\s*(?:회|분|시간|일|개월)", label
-                )
-                if common_title or nominal_heading or text == appendix_title:
-                    title = text
-                    continue
-            yield dict(chunk, heading=title) if title and title != heading else chunk
+            if _is_section_title(text, heading, appendix_title):
+                title = text
+                continue
+            chunk["heading"] = title or heading
+            yield chunk
+
+
+def mark_page_boundaries(chunks):
+    for left, right in pairwise(chunks):
+        if (left["kind"] != "KGMP" or right["kind"] != "KGMP" or left["source"] != right["source"]
+                or left["location"] == right["location"]):
+            continue
+        end, start = left["text"].rstrip(), right["text"].lstrip()
+        if end.endswith((".", "!", "?")):
+            continue
+        # '말한' + '다. 다만, …'처럼 한글 뒤의 '다.'는 종결음절과 항목 기호가 겹친다.
+        if re.search(r"[가-힣]$", end) and re.match(r"^다\.(?:\s|$)", start):
+            right["ambiguous_list_marker"] = True
+        elif re.match(r"^(?:[가-하]|\d+)[.)]\s|^[①-⑳]", start):
+            continue
+        warning = f"쪽 경계 원문 확인 필요 ({left['location']} · {right['location']})"
+        for chunk in (left, right):
+            chunk["warning"] = " · ".join(filter(None, (chunk["warning"], warning)))
+
+
+@lru_cache(maxsize=1)
+def _embedding_model():
+    from sentence_transformers import SentenceTransformer
+
+    options = dict(revision=MODEL_REVISION, cache_folder=str(ROOT / ".cache/huggingface"))
+    try:
+        return SentenceTransformer(MODEL_ID, local_files_only=True, **options)
+    except OSError:
+        return SentenceTransformer(MODEL_ID, **options)
+
+
+def _encode(texts, prefix, *, show_progress=False):
+    return _embedding_model().encode(
+        texts, prompt=prefix, normalize_embeddings=True, convert_to_numpy=True, show_progress_bar=show_progress
+    )
+
+
+def _passage_embeddings(chunks):
+    import numpy as np
+
+    texts = []
+    for chunk in chunks:
+        parents = [item["text"] for item in chunk.get("clause_context", [])]
+        context = parents or [chunk["scope"].partition("\n")[0].lstrip("# "), chunk["heading"]]
+        texts.append(" ".join(dict.fromkeys([*context, chunk["text"]])).strip())
+    key = json.dumps([MODEL_ID, MODEL_REVISION, PASSAGE_PREFIX, texts], ensure_ascii=False).encode()
+    cache = ROOT / ".cache/capa-embeddings" / (hashlib.sha256(key).hexdigest() + ".npy")
+    try:
+        return np.load(cache, allow_pickle=False)
+    except FileNotFoundError:
+        pass
+    except PermissionError:
+        # 캐시를 읽을 수 없으면 이번 Qdrant 적재에 쓸 벡터를 다시 계산한다.
+        return _encode(texts, PASSAGE_PREFIX, show_progress=True)
+
+    embeddings = _encode(texts, PASSAGE_PREFIX, show_progress=True)
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=cache.parent) as directory:
+            tmp = Path(directory) / cache.name
+            np.save(tmp, embeddings, allow_pickle=False)
+            tmp.replace(cache)
+    except PermissionError:
+        # 캐시 저장에 실패해도 계산한 벡터로 적재할 수 있다.
+        pass
+    return embeddings
+
+
+@lru_cache(maxsize=1)
+def _qdrant_client():
+    from dotenv import dotenv_values
+    from qdrant_client import QdrantClient
+
+    config = {**dotenv_values(ROOT / ".env"), **os.environ}
+    url, key = config.get("QDRANT_URL"), config.get("QDRANT_API_KEY")
+    if not url or not key:
+        raise ValueError("프로젝트 .env에 QDRANT_URL과 QDRANT_API_KEY를 설정하세요.")
+    return QdrantClient(url=url, api_key=key, timeout=60)
+
+
+def _index_collection(chunks):
+    from qdrant_client import models
+    from qdrant_client.http.exceptions import UnexpectedResponse
+
+    # 같은 버전의 자료는 같은 포인트 ID를 사용해 중단된 적재를 재시도할 수 있다.
+    version = json.dumps([1, MODEL_ID, MODEL_REVISION, PASSAGE_PREFIX, chunks],
+                         ensure_ascii=False, sort_keys=True).encode()
+    collection = "capa_passages_" + hashlib.sha256(version).hexdigest()[:24]
+    client = _qdrant_client()
+    exists = client.collection_exists(collection)
+    if exists and client.count(collection, exact=True).count == len(chunks):
+        return collection
+
+    vectors = _passage_embeddings(chunks)
+    if not exists:
+        try:
+            client.create_collection(collection, vectors_config=models.VectorParams(
+                size=vectors.shape[1], distance=models.Distance.COSINE))
+        except UnexpectedResponse as error:
+            if error.status_code != 409:
+                raise
+    client.create_payload_index(collection, "source", models.PayloadSchemaType.KEYWORD, wait=True)
+    points = (models.PointStruct(id=i, vector=vector.tolist(), payload=chunk)
+              for i, (chunk, vector) in enumerate(zip(chunks, vectors, strict=True)))
+    client.upload_points(collection, points, batch_size=64, wait=True)
+    if client.count(collection, exact=True).count != len(chunks):
+        raise RuntimeError(f"Qdrant 색인의 구절 수가 원문과 다릅니다. {collection}")
+    return collection
 
 
 @lru_cache(maxsize=1)
 def _load_index(corpus_stamp, source_stamps):
-    from sklearn.feature_extraction.text import TfidfVectorizer
-
     corpus = json.loads(CORPUS.read_text(encoding="utf-8"))
-    if corpus["sources"] != fingerprints(source_files()):
+    if corpus["sources"] != fingerprints(path for path, _, _ in source_stamps):
         raise ValueError(f"원문이 변경되었습니다. 검색 자료를 갱신하세요. {BUILD_COMMAND}")
-    # 앞쪽이 문장 중간에 끝나고 다음 쪽이 새 항목으로 시작하지 않으면 양쪽 원문을 확인한다.
-    for left, right in pairwise(corpus["chunks"]):
-        if (left["kind"] == right["kind"] == "KGMP" and left["location"] != right["location"]
-                and not left["text"].endswith((".", "!", "?"))
-                and not re.match(r"^(?:[가-하]|\d+)[.)]\s|^[①-⑳]", right["text"])):
-            warning = f"쪽 경계 원문 확인 필요 ({left['location']} · {right['location']})"
-            for chunk in (left, right):
-                chunk["warning"] = chunk["warning"] or warning
+    mark_page_boundaries(corpus["chunks"])
     chunks = list(search_passages(corpus["chunks"]))
-    # 한글 복합어와 조사 변형을 부분 일치시킨다.
-    vectorizer = TfidfVectorizer(analyzer="char", ngram_range=(2, 4), sublinear_tf=True)
-    matrix = vectorizer.fit_transform([
-        c["text"] if c["text"] == c["heading"] else f"{c['heading']} {c['text']}" for c in chunks
-    ])
-    scopes = vectorizer.transform([c["scope"] + " " + c["heading"] for c in chunks])
-    # 두 고정 검색어의 유사도는 원문 색인이 바뀔 때만 다시 계산한다.
-    fixed_queries = ["일탈 근본원인 조사 시정조치 예방조치 CAPA", "공정변수 설정 값 운전 범위"]
-    capa_scores, parameter_scores = (matrix @ vectorizer.transform(fixed_queries).T).toarray().T
-    return chunks, vectorizer, matrix, scopes, capa_scores, parameter_scores
+    sources = list(dict.fromkeys(chunk["source"] for chunk in chunks))
+    exact_matches = {}
+    for i, chunk in enumerate(chunks):
+        exact_matches.setdefault(chunk["text"], []).append(i)
+    return _index_collection(chunks), sources, exact_matches
 
 
-def retrieve_evidence(causes, report=None):
+def _query_passages(collection, sources, exact_ids, vector):
+    from qdrant_client import models
+
+    filters = [(models.FieldCondition(key="source", match=models.MatchValue(value=source)), 5)
+               for source in sources]
+    # 일치 구절은 유사도 상위 5개 밖에도 있을 수 있다. 문서별 점수 보정 전에 모두 가져온다.
+    if exact_ids:
+        filters.append((models.HasIdCondition(has_id=exact_ids), len(exact_ids)))
+    query = vector.tolist()
+    requests = [models.QueryRequest(query=query, filter=models.Filter(must=[condition]),
+                                    params=models.SearchParams(exact=True), limit=limit, with_payload=True)
+                for condition, limit in filters]
+    return _qdrant_client().query_batch_points(collection, requests=requests)
+
+
+def _rank_passages(collection, sources, exact_ids, exact_text, vector):
+    results = _query_passages(collection, sources, exact_ids, vector)
+    best_by_source = {source: result.points[0].score for source, result in zip(sources, results)
+                      if result.points}
+    by_kind = {}
+    for result in results:
+        for point in result.points:
+            chunk, score = point.payload, point.score
+            if chunk["kind"] == "합성 SOP":
+                score = (score + best_by_source[chunk["source"]]) / 2
+            rank = (chunk["text"] == exact_text, score, -point.id)
+            by_kind.setdefault(chunk["kind"], {})[point.id] = (rank, chunk)
+    passages = []
+    for candidates in by_kind.values():
+        for _, chunk in nlargest(5, candidates.values(), key=itemgetter(0)):
+            passages.append(dict(chunk, text=chunk["warning"] or chunk["text"]))
+    return passages
+
+
+def _retrieve_queries(queries):
+    queries = list(queries)
+    if not queries:
+        return {}
     if not CORPUS.is_file():
         raise FileNotFoundError(f"KGMP·SOP 검색 자료를 먼저 생성하세요. {BUILD_COMMAND}")
-    paths = source_files()
     source_stamps = []
-    for path in paths:
+    for path in source_files():
         stat = path.stat()
-        source_stamps.append((path.name, stat.st_mtime_ns, stat.st_size))
-    chunks, vectorizer, matrix, scopes, capa_scores, parameter_scores = _load_index(
-        CORPUS.stat().st_mtime_ns, tuple(source_stamps)
-    )
-    report = report or {}
-    process = str(report.get("process") or "")
-    equipment = str(report.get("equipment") or "").split("(")[0].strip()
-    context = f"{process} {equipment}".strip()
-    # 타정 RCA에서는 완제의약품 제조와 공통 설비 적격성평가 별표를 우선 검토한다.
-    # 해당 범위 밖의 구절도 원인과 관련되면 후보로 남는다.
-    tablet = "타정" in context
-    scope_scores = (scopes @ vectorizer.transform([context]).T).toarray().ravel()
-    weights = []
-    scope_labels = []
-    for chunk, similarity in zip(chunks, scope_scores):
-        scope = chunk["scope"]
-        weight = 1 + min(float(similarity), 1)
-        matched = any(term and term in scope for term in (process, equipment))
-        if tablet and chunk["kind"] == "KGMP":
-            common = scope.startswith(("[별표 17]", "[별표 13]"))
-            weight *= 2 if common else (0.55 if scope else 1)
-            matched = matched or common
-        products = re.search(r"제품\s*(\d+(?:·\d+)*)", scope)
-        if report.get("code") is not None and products and str(report["code"]) not in products[1].split("·"):
-            weight *= 0.4
-            matched = False
-        weights.append(weight)
-        scope_labels.append("공정 관련 후보" if matched else "적용 범위 확인 필요")
+        source_stamps.append((path, stat.st_mtime_ns, stat.st_size))
+    collection, sources, exact_matches = _load_index(CORPUS.stat().st_mtime_ns, tuple(source_stamps))
     evidence = {}
-    for cause_id, cause in causes.items():
-        cause_text = cause["근본원인 후보"]
-        evidence_text = " ".join(str(cause.get(key) or "") for key in ("근본원인 후보", "검증 근거", "채택 가설"))
-        queries = vectorizer.transform([cause_text, evidence_text])
-        cause_scores, evidence_scores = (matrix @ queries.T).toarray().T
-        # 배치 통계나 반복된 검증 문구가 원인 자체보다 큰 비중을 차지하지 않도록 한다.
-        relevance = (0.65 * cause_scores + 0.35 * evidence_scores) * weights
-        hits = []
-        for kind in ("KGMP", "합성 SOP"):
-            ranking = relevance
-            if kind == "KGMP" and re.search(r"설정\s*값|레시피|공정\s*조건", cause_text):
-                ranking = relevance + parameter_scores * weights
-            candidates = [i for i, c in enumerate(chunks) if c["kind"] == kind and ranking[i] > 0]
-            ranked = sorted(candidates, key=ranking.__getitem__, reverse=True)[:3]
-            if kind == "KGMP" and candidates:
-                ranked.append(max(candidates, key=lambda i: relevance[i] + capa_scores[i] * weights[i]))
-            for i in dict.fromkeys(ranked):
-                hit = dict(chunks[i], applicability=scope_labels[i])
-                if hit["warning"]:
-                    hit["text"] = hit["warning"]
-                hits.append(hit)
-        evidence[cause_id] = hits
+    vectors = _encode([query.strip() for _, query, _ in queries], "query: ")
+    for (key, _, exact_text), vector in zip(queries, vectors, strict=True):
+        evidence[key] = _rank_passages(collection, sources, exact_matches.get(exact_text, []), exact_text, vector)
     return evidence
+
+
+def retrieve_evidence(causes):
+    """채택된 원인과 검증 근거로 원문 구절을 검색한다."""
+    queries = []
+    for cause_id, cause in causes.items():
+        query = " ".join(str(cause[key]) for key in ("근본원인 후보", "검증 근거", "채택 가설") if cause.get(key))
+        queries.append((cause_id, query, cause["근본원인 후보"].strip()))
+    return _retrieve_queries(queries)
+
+
+def retrieve_effectiveness_evidence(actions):
+    """승인된 조치마다 효과를 확인할 기록과 관찰 기준을 같은 KGMP·SOP 색인에서 찾는다."""
+    return _retrieve_queries(
+        (key, f"{action} 조치 후 효과 확인에 필요한 관찰 항목, 점검 기록 및 판정 기준", action.strip())
+        for key, action in actions.items()
+    )

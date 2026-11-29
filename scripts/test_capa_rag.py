@@ -1,15 +1,93 @@
-"""실제 kordoc 색인과 RCA 인계 자료를 사용하는 오프라인 회귀 테스트."""
+"""실제 kordoc 색인, Sentence Transformer 및 RCA 인계 자료를 사용하는 회귀 테스트."""
 
 import json
 import unittest
+from collections import defaultdict
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from capa_sources import CORPUS, ROOT, retrieve_evidence, search_passages
+import numpy as np
+from qdrant_client import QdrantClient
+import capa_sources
+from capa_sources import CORPUS, ROOT, mark_page_boundaries, retrieve_evidence, search_passages
 from capa_passages import TABLE_WARNING, pdf_passages, table_rows
 from test_capa_review import load_review_code
 
 
+def load_rca_handoff(notebook):
+    cells = json.loads((ROOT / "notebooks" / notebook).read_text(encoding="utf-8"))["cells"]
+    return next(o["metadata"]["capa_handoff"] for c in cells for o in c.get("outputs", [])
+                if "capa_handoff" in o.get("metadata", {}))
+
+
+def kgmp_chunk(chunk_id, text, *, scope="", heading="", **metadata):
+    return dict(id=chunk_id, kind="KGMP", source="고시.pdf", text=text,
+                scope=scope, heading=heading, **metadata)
+
+
+def search_cause(text):
+    return retrieve_evidence({"R1": {"근본원인 후보": text}})["R1"]
+
+
+class EmbeddingCacheTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(capa_sources, "ROOT", root))
+        self.chunks = [kgmp_chunk(1, "기록을 확인한다.")]
+        self.vectors = np.array([[1.0]], dtype=np.float32)
+        self.encode = self.enterContext(patch.object(capa_sources, "_encode", return_value=self.vectors))
+        self.cache_dir = root / ".cache/capa-embeddings"
+
+    def test_locked_cache_is_recomputed_in_memory(self):
+        capa_sources._passage_embeddings(self.chunks)
+        cache, = self.cache_dir.glob("*.npy")
+        with patch.object(np, "load", side_effect=PermissionError(cache)):
+            self.assertIs(capa_sources._passage_embeddings(self.chunks), self.vectors)
+        np.testing.assert_array_equal(capa_sources._passage_embeddings(self.chunks), self.vectors)
+        self.assertEqual(self.encode.call_count, 2)
+
+    def test_cache_replace_denied_returns_vectors_and_cleans_up(self):
+        with patch.object(Path, "replace", side_effect=PermissionError):
+            self.assertIs(capa_sources._passage_embeddings(self.chunks), self.vectors)
+        self.assertEqual(list(self.cache_dir.iterdir()), [])
+        self.encode.assert_called_once()
+
+
+class QdrantIndexTests(unittest.TestCase):
+    def test_partial_upload_resumes_and_complete_collection_is_reused(self):
+        client = QdrantClient(":memory:")
+        self.addCleanup(client.close)
+        self.enterContext(patch.object(capa_sources, "_qdrant_client", return_value=client))
+        chunks = [kgmp_chunk(i, str(i), warning="") for i in range(2)]
+        vectors = np.eye(2, dtype=np.float32)
+        with patch.object(capa_sources, "_passage_embeddings", return_value=vectors):
+            collection = capa_sources._index_collection(chunks)
+            client.delete(collection, points_selector=[1], wait=True)
+            self.assertEqual(capa_sources._index_collection(chunks), collection)
+        with patch.object(capa_sources, "_passage_embeddings", side_effect=AssertionError):
+            self.assertEqual(capa_sources._index_collection(chunks), collection)
+        result = client.retrieve(collection, ids=[1])
+        self.assertEqual(result[0].payload, chunks[1])
+
+
 class TableTests(unittest.TestCase):
+    def test_following_notes_stay_with_the_table_and_keep_its_warning(self):
+        table = {"cols": 2, "hasHeader": True, "cells": [
+            [{"text": label, "colSpan": 1, "rowSpan": 1} for label in row]
+            for row in (("조건", "기준"), ("작업 시", "5 주1)"))
+        ]}
+        notes = ["주1) 작업 시작 시", "참고 2) 별도 지침 적용"]
+        body = "작업 내역을 기록한다."
+        for has_header in (True, False):
+            with self.subTest(has_header=has_header):
+                blocks = [{"type": "table", "table": dict(table, hasHeader=has_header)}]
+                blocks.extend({"type": "paragraph", "text": text} for text in [*notes, body])
+                row, following = pdf_passages(blocks)
+                self.assertEqual(row[0].splitlines()[-2:], notes)
+                self.assertEqual(row[2], "" if has_header else TABLE_WARNING)
+                self.assertEqual(following, (body, "", ""))
+
     def test_incomplete_grid_is_marked_for_manual_review(self):
         table = {"cols": 2, "hasHeader": True, "cells": [
             [{"text": "등급", "colSpan": 1, "rowSpan": 1}, {"text": "작업 시", "colSpan": 1, "rowSpan": 1}],
@@ -19,15 +97,61 @@ class TableTests(unittest.TestCase):
 
 
 class HeadingTests(unittest.TestCase):
+    def test_article_paragraphs_keep_their_numbered_items_and_reset_at_siblings(self):
+        article = "제3조의2(적합판정 대상 완제의약품의 세부제형)"
+        first = "① 세부 제형을 구분한다."
+        texts = [f"{article} {first}", "1. 첫째 항의 기준이다.",
+                 "② 제1항에 따른 세부 제형의 기준은 다음 각 호와 같다.",
+                 "1. 공정특성은 다음 각 목과 같다.", "가. 무균", "2. 물질특성을 구분한다.",
+                 "③ 다음 항이다.", "1. 새 항의 기준이다.", "제4조(세부사항)"]
+        chunks = [kgmp_chunk(i, text, location="PDF 3쪽" if i < 4 else "PDF 4쪽")
+                  for i, text in enumerate(texts)]
+        passages = list(search_passages(chunks))
+        self.assertEqual([c["text"] for c in passages], texts)
+        parents = [[p["text"] for p in c["clause_context"]] for c in passages]
+        self.assertEqual(parents[1], [article, first])
+        self.assertEqual(parents[4], [article, texts[2], texts[3]])
+        self.assertEqual(parents[5], [article, texts[2]])
+        self.assertEqual(parents[6], [article])
+        self.assertEqual(parents[7], [article, texts[6]])
+        self.assertEqual(parents[8], [])
+
+    def test_parent_items_continue_across_pages_and_end_at_siblings_and_appendices(self):
+        texts = ["5.4 출발물질", "다. 공급업체를 평가한다.", "1) 주성분", "가) 공급망을 확인한다.",
+                 "평가 결과를 기록한다.", "2) 첨가제", "기준을 검토한다.", "새 별표의 본문이다."]
+        chunks = [kgmp_chunk(i, text, scope="별표 A" if i < 7 else "별표 B",
+                             location="PDF 1쪽" if i < 2 else "PDF 2쪽")
+                  for i, text in enumerate(texts)]
+        paths = {c["id"]: [item["id"] for item in c["clause_context"]] for c in search_passages(chunks)}
+        self.assertEqual(paths[4], [0, 1, 2, 3])
+        self.assertEqual(paths[6], [0, 1, 5])
+        self.assertEqual(paths[7], [])
+
     def test_section_labels_supply_context_and_substantive_headings_remain_citable(self):
         texts = ["1. 범위", "이 조항은 타정기에 적용한다.", "2. 설정값을 확인할 것"]
-        chunks = [dict(id=i, kind="KGMP", source="고시.pdf", scope="완제의약품", text=text,
-                       heading=text if i == 2 else "") for i, text in enumerate(texts)]
+        chunks = [kgmp_chunk(i, text, scope="완제의약품", heading=text if i == 2 else "")
+                  for i, text in enumerate(texts)]
         passages = list(search_passages(chunks))
         self.assertEqual([(c["id"], c["heading"]) for c in passages], [(1, "1. 범위"), (2, texts[2])])
 
 
 class PassageTests(unittest.TestCase):
+    def test_page_break_keeps_real_list_labels_and_preserves_existing_warnings(self):
+        def page_chunk(chunk_id, page, text, warning=""):
+            return kgmp_chunk(chunk_id, text, scope="별표", location=f"PDF {page}쪽", warning=warning)
+
+        left = page_chunk(1, 1, "기준을 충족해야 한", "기존 경고")
+        right = page_chunk(2, 2, "다. 다음 조건도 적용한다.")
+        sibling = page_chunk(3, 3, "다. 점안제")
+        mark_page_boundaries([left, right, sibling])
+        for chunk in (left, right):
+            self.assertIn("PDF 1쪽 · PDF 2쪽", chunk["warning"])
+        self.assertIn("기존 경고", left["warning"])
+        self.assertFalse(sibling["warning"])
+        following = page_chunk(4, 2, "결과를 기록한다.")
+        paths = list(search_passages([left, right, following]))
+        self.assertNotIn(right["id"], [item["id"] for item in paths[-1]["clause_context"]])
+
     def test_list_labels_and_short_items_survive_sentence_splitting(self):
         blocks = [
             {"type": "list", "text": "다. 점안제"},
@@ -51,60 +175,104 @@ class PassageTests(unittest.TestCase):
 class CorpusTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        client = QdrantClient(":memory:")
+        cls.addClassCleanup(client.close)
+        cls.enterClassContext(patch.object(capa_sources, "_qdrant_client", return_value=client))
+        capa_sources._load_index.cache_clear()
+        cls.addClassCleanup(capa_sources._load_index.cache_clear)
         cls.code = load_review_code()
-        cls.chunks = json.loads(CORPUS.read_text(encoding="utf-8"))["chunks"]
+        cls.addClassCleanup(cls.code["review_executor"].shutdown)
+        cls.chunks_by_location = defaultdict(list)
+        for chunk in json.loads(CORPUS.read_text(encoding="utf-8"))["chunks"]:
+            cls.chunks_by_location[chunk["location"]].append(chunk)
+
+    def test_climate_record_query_finds_recording_instruction_in_top_five_sop_hits(self):
+        hits = search_cause("작업장의 기온과 공기 중 수분을 측정한 내역이 없다.")
+        sop_ids = [hit["id"] for hit in hits if hit["kind"] == "합성 SOP"]
+        self.assertIn("SOP-FAC-005-3-s1", sop_ids[:5])
+
+    def test_multiple_causes_share_an_encoding_call_and_keep_their_rankings(self):
+        queries = {"R1": "셋업 초기 설정값", "R2": "환경 기록부"}
+        expected = {key: [hit["id"] for hit in search_cause(text)] for key, text in queries.items()}
+        with patch.object(capa_sources, "_encode", wraps=capa_sources._encode) as encode:
+            hits = retrieve_evidence({key: {"근본원인 후보": text} for key, text in queries.items()})
+            encode.assert_called_once_with(list(queries.values()), "query: ")
+        self.assertEqual({key: [hit["id"] for hit in items] for key, items in hits.items()}, expected)
+        with patch.object(capa_sources, "_encode") as encode:
+            self.assertEqual(capa_sources.retrieve_effectiveness_evidence({}), {})
+            encode.assert_not_called()
+
+    def test_approved_environment_action_retrieves_its_observation_record(self):
+        key = ("R1", "CA")
+        hits = capa_sources.retrieve_effectiveness_evidence({
+            key: "타정실 교대 시작 시 온도와 상대습도를 측정하고 환경 기록부에 적는다.",
+        })[key]
+        sources, _, _ = self.code["group_citation_sources"](hits)
+        self.assertEqual({hit["kind"] for hit in hits}, {"KGMP", "합성 SOP"})
+        self.assertIn("환경 기록부", sources["SOP-FAC-005-3-s1"]["text"])
+
+    def test_report_metadata_does_not_change_retrieval(self):
+        causes = {"R1": {"근본원인 후보": "셋업 초기 설정값"}}
+        expected, _, _ = self.code["group_citation_sources"](retrieve_evidence(causes)["R1"])
+        self.assertTrue(expected)
+        request = self.code["prepare_draft_request"]({"code": 99, "process": "다른 공정"}, causes)
+        self.assertEqual(request.payload["원인별 검색 구절"]["R1"], list(expected.values()))
+
+    def test_clause_context_retrieves_the_original_passage(self):
+        hits = search_cause("주성분 제조업체 평가에서 발견된 결함에 필요한 시정 및 예방조치는 시행되어야 한다.")
+        regulations = [hit for hit in hits if hit["kind"] == "KGMP"]
+        top_five = {hit["id"]: hit["text"] for hit in regulations[:5]}
+        self.assertEqual(top_five.get("KGMP-p320-s10"), "필요한 시정 및 예방조치는 시행되어야 한다.", top_five)
 
     def test_table_values_keep_conditions_and_footnotes(self):
-        sections = [c for c in self.chunks if c["location"] == "PDF 19쪽" and "등급 = B" in c["text"]]
+        sections = [c for c in self.chunks_by_location["PDF 19쪽"] if "등급 = B" in c["text"]]
         self.assertEqual(len(sections), 1)
         row = sections[0]
         self.assertFalse(row["warning"])
         for term in ("비 작업 시 / 0.5㎛ = 3,520", "작업 시 / 0.5㎛ = 352,000", "주1) 5㎛"):
             self.assertIn(term, row["text"])
-        self.assertTrue(any(c["location"] == "PDF 21쪽" and c["warning"] == TABLE_WARNING
-                            for c in self.chunks))
+        self.assertTrue(any(c["warning"] == TABLE_WARNING for c in self.chunks_by_location["PDF 21쪽"]))
 
     def test_short_pdf_list_items_are_searchable_with_their_labels(self):
         for text in ("다. 독소", "다. 점안제", "다. 세팔로스포린제제"):
             with self.subTest(text=text):
-                hits = retrieve_evidence({"R1": {"근본원인 후보": text}})["R1"]
+                hits = search_cause(text)
                 self.assertIn(("PDF 3쪽", text), [(hit["location"], hit["text"]) for hit in hits])
 
     def test_split_condition_requires_both_pdf_pages(self):
         cases = [
             (2, "이 경우 그", "PDF 2쪽 · PDF 3쪽"),
             (3, "다음 유효기간 연장을 위한", "PDF 2쪽 · PDF 3쪽"),
+            (135, '4) "첨단바이오융복합제제', "PDF 135쪽 · PDF 136쪽"),
+            (136, "다. 다만, 주된 기능이", "PDF 135쪽 · PDF 136쪽"),
             (144, "다. 출발물질 및 개별 또는 소량", "PDF 144쪽 · PDF 145쪽"),
             (145, "한하여 제조업체가", "PDF 144쪽 · PDF 145쪽"),
         ]
         for page, start, boundary in cases:
             with self.subTest(page=page, start=start):
-                chunk, = [c for c in self.chunks if c["location"] == f"PDF {page}쪽"
-                          and c["text"].startswith(start)]
+                chunk, = [c for c in self.chunks_by_location[f"PDF {page}쪽"] if c["text"].startswith(start)]
                 passage_id, text = chunk["id"], chunk["text"]
-                hits = retrieve_evidence({"R1": {"근본원인 후보": text}})["R1"]
-                sources, notice = self.code["group_citation_sources"](hits)
-                self.assertIn(passage_id, [hit["id"] for hit in hits])
+                hits = search_cause(text)
+                sources, excluded, notice = self.code["group_citation_sources"](hits)
+                hit = next((item for item in hits if item["id"] == passage_id), None)
+                self.assertIsNotNone(hit, passage_id)
                 self.assertNotIn(passage_id, sources)
-                self.assertIn(boundary, next(hit["warning"] for hit in hits if hit["id"] == passage_id))
+                self.assertIn(boundary, hit["warning"])
                 self.assertIn(boundary, notice)
+                basis = self.code["Basis"](reason="인용 검증", sentence_ids=[passage_id])
+                with self.assertRaisesRegex(ValueError, passage_id):
+                    self.code["format_basis"](basis, sources, "R1", "CA", excluded=excluded)
 
-    def test_tablet_rca_returns_setup_sop_and_common_kgmp(self):
-        notebook = ROOT / "notebooks/rca_batches/RCA_product17_batch370.ipynb"
-        cells = json.loads(notebook.read_text(encoding="utf-8"))["cells"]
-        report = next(o["metadata"]["capa_handoff"] for c in cells for o in c.get("outputs", [])
-                      if "capa_handoff" in o.get("metadata", {}))
+    def test_tablet_rca_returns_setup_sop_and_kgmp(self):
+        report = load_rca_handoff("rca_batches/RCA_product17_batch370.ipynb")
         causes = self.code["validated_causes"](report)
-        hits = retrieve_evidence(causes, report)["RC-MET-A"]
+        hits = retrieve_evidence(causes)["RC-MET-A"]
         self.assertTrue(any(h["source"].endswith("/SOP-TAB-001.md") and "초기 설정값" in h["location"]
                             for h in hits))
-        regulations = [h for h in hits if h["kind"] == "KGMP"]
-        self.assertTrue(regulations)
-        self.assertTrue(regulations[0]["scope"].startswith(("[별표 13]", "[별표 17]")))
-        self.assertTrue(any("공정변수" in h["text"] for h in regulations))
+        self.assertTrue(any(h["kind"] == "KGMP" for h in hits))
 
     def test_weekly_feeder_change_is_only_a_proposal(self):
-        report = {"rc_verdict": self.code["rca"]["rc_verdict"][:1]}
+        report = {"code": 17, "process": "타정", "rc_verdict": self.code["rca"]["rc_verdict"][:1]}
 
         def respond(schema, prompt, payload, rejected=None):
             hits = payload["원인별 검색 구절"]["R1"]

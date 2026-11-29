@@ -18,10 +18,12 @@ def notebook_code_cells():
     return {cell["id"]: "".join(cell["source"]) for cell in notebook["cells"] if cell["cell_type"] == "code"}
 
 
-def load_review_code():
+def load_review_code(cells=None):
+    if cells is None:
+        cells = notebook_code_cells()
     scope = {"__name__": "capa_review"}
     with patch("dotenv.load_dotenv"), patch.object(Path, "cwd", return_value=NOTEBOOK.parent):
-        for cell_id, source in notebook_code_cells().items():
+        for cell_id, source in cells.items():
             if cell_id != "start-review":
                 exec(compile(source, f"{NOTEBOOK}#{cell_id}", "exec"), scope)
     return scope
@@ -30,22 +32,34 @@ def load_review_code():
 class ReviewTests(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
-        cls.code = load_review_code()
+        cells = notebook_code_cells()
+        cls.code = load_review_code(cells)
+        cls.start_review_cell = compile(cells["start-review"], f"{NOTEBOOK}#start-review", "exec")
         cls.addClassCleanup(cls.code["review_executor"].shutdown)
 
     def setUp(self):
         self.draft_panel = self.code["widgets"].VBox()
         self.panel = self.code["widgets"].VBox()
+        self.request_actions = self.code["request_actions"]
         self.model = Mock(side_effect=self.respond)
-        self.enterContext(patch.dict(self.code, request_actions=self.model, retrieve_evidence=self.evidence))
+        self.effectiveness_search = Mock(side_effect=self.evidence)
+        self.enterContext(patch.dict(self.code, request_actions=self.model, retrieve_evidence=self.evidence,
+                                     retrieve_effectiveness_evidence=self.effectiveness_search))
 
     def start_review_task(self):
         return asyncio.create_task(self.code["review_capa"](self.draft_panel, self.panel, self.code["rca"]))
 
+    def start_notebook_review(self, *, batch=None):
+        scope = dict(self.code, display=Mock())
+        if batch is not None:
+            scope["rca"] = dict(scope["rca"], batch=batch)
+        exec(self.start_review_cell, scope)
+        return scope
+
     @staticmethod
-    def evidence(causes, report):
+    def evidence(causes):
         return {key: [{"id": f"{key}-doc", "kind": "합성 SOP", "source": "example.md",
-                       "scope": "금형·펀치", "applicability": "적용 범위 확인 필요",
+                       "scope": "금형·펀치",
                        "location": "3. 점검", "text": "교체 이력을 기록한다."}] for key in causes}
 
     def respond(self, schema, prompt, payload, rejected=None):
@@ -54,33 +68,62 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
             actions = []
             for cause_id, hits in payload["원인별 검색 구절"].items():
                 actions.append({"cause_id": cause_id, "ca": f"CA {attempt}", "pa": f"PA {attempt}",
-                                "ca_basis": {"reason": "교체 이력 확인", "sentence_ids": [hits[0]["id"]]},
+                                "ca_basis": {"reason": "교체 이력 확인", "sentence_ids": [hits[0]["id"]] if hits else []},
                                 "pa_basis": {"reason": "RCA에 따른 제안", "sentence_ids": []}})
             return schema(actions=actions)
         self.assertIs(schema, self.code["ExamplePlans"])
         actions = [
             {"cause_id": item["cause_id"], "code": item["code"], "narrative": f"계획 {attempt}",
-             "method": "", "scope": "", "period": "", "criterion": "",
+             "method": "후속 점검표에 정렬 확인값이 기록됨", "scope": "후속 교체 작업", "period": "4주",
+             "criterion_sentence_ids": [hit["인용 ID"] for hit in item["평가용 검색 구절"][:1]],
+             "observed_count": 10, "met_count": 10 if item["code"] == "CA" else 9,
              "execution_example": f"가상 실행 {attempt}", "observation_example": f"가상 관찰 {attempt}"}
             for item in payload
         ]
         return schema(actions=actions)
 
+    def fail_model_call(self, call_number, message):
+        def respond(*args):
+            if self.model.call_count == call_number:
+                raise RuntimeError(message)
+            return self.respond(*args)
+
+        self.model.side_effect = respond
+
+    def use_invalid_citation(self, passage_id):
+        def respond(*args):
+            draft = self.respond(*args)
+            draft.actions[0].ca_basis.sentence_ids = [passage_id]
+            return draft
+
+        self.model.side_effect = respond
+
     async def wait_for_buttons(self, previous=None, *, panel=None):
+        if panel is None:
+            panel = self.panel
+        widgets = self.code["widgets"]
         async with asyncio.timeout(5):
             while True:
-                children = (self.panel if panel is None else panel).children
+                children = panel.children
                 if len(children) == 3 and children[-1] is not previous:
-                    self.assertIsInstance(children[0], self.code["widgets"].Label)
-                    self.assertIsInstance(children[-1], self.code["widgets"].HBox)
-                    self.assertIsInstance(children[1], (self.code["widgets"].HTML, self.code["widgets"].Label))
-                    self.assertEqual([button.description for button in children[-1].children], ["승인", "반려"])
-                    return children[-1]
+                    status, content, buttons = children
+                    self.assertIsInstance(status, widgets.Label)
+                    self.assertIsInstance(content, (widgets.HTML, widgets.Label))
+                    self.assertIsInstance(buttons, widgets.HBox)
+                    approve, reject = buttons.children
+                    self.assertEqual(approve.description, "승인")
+                    self.assertEqual(reject.description, "다시 시도" if approve.disabled else "반려")
+                    return buttons
                 await asyncio.sleep(0.01)
 
+    async def approve_both_stages(self, scope):
+        for panel in (scope["draft_panel"], scope["review_panel"]):
+            buttons = await self.wait_for_buttons(panel=panel)
+            buttons.children[0].click()
+        await asyncio.wait_for(scope["review_task"], 5)
+
     async def test_one_cell_runs_both_stages_and_keeps_approved_draft(self):
-        scope = dict(self.code, display=Mock())
-        exec(notebook_code_cells()["start-review"], scope)
+        scope = self.start_notebook_review()
         first, second = scope["draft_panel"], scope["review_panel"]
         self.assertIsNot(first, second)
         scope["display"].assert_called_once_with(first, second)
@@ -101,19 +144,17 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.model.call_count, 3)
 
     async def test_rerun_reuses_pending_decision_until_input_changes(self):
-        start_review = notebook_code_cells()["start-review"]
-        scope = dict(self.code, display=Mock())
-        exec(start_review, scope)
+        scope = self.start_notebook_review()
         first, second = scope["draft_panel"], scope["review_panel"]
         (await self.wait_for_buttons(panel=first)).children[0].click()
         stale = await self.wait_for_buttons(panel=second)
         pending = scope["review_task"]
-        exec(start_review, scope)
+        exec(self.start_review_cell, scope)
         self.assertIs(scope["review_task"], pending)
         self.assertIs(scope["review_panel"].children[-1], stale)
         self.assertEqual(self.model.call_count, 2)
         scope["rca"] = dict(scope["rca"], batch="new")
-        exec(start_review, scope)
+        exec(self.start_review_cell, scope)
         with self.assertRaises(asyncio.CancelledError):
             await pending
         stale.children[0].click()
@@ -139,20 +180,18 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
             return self.respond(schema, prompt, payload, rejected)
 
         self.model.side_effect = respond
-        start = notebook_code_cells()["start-review"]
-        scope = dict(self.code, display=Mock(), rca=dict(self.code["rca"], batch="first"))
-        exec(start, scope)
+        scope = self.start_notebook_review(batch="first")
         try:
             self.assertTrue(await asyncio.to_thread(started.wait, 3))
             first = scope["review_task"]
-            exec(start, scope)
+            exec(self.start_review_cell, scope)
             self.assertIs(scope["review_task"], first)
             scope["rca"]["batch"] = "intermediate"
-            exec(start, scope)
+            exec(self.start_review_cell, scope)
             intermediate = scope["review_task"]
             await asyncio.sleep(0)
             scope["rca"]["batch"] = "latest"
-            exec(start, scope)
+            exec(self.start_review_cell, scope)
             with self.assertRaises(asyncio.CancelledError):
                 await intermediate
             self.assertTrue(first.cancelled())
@@ -160,20 +199,47 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         finally:
             release.set()
 
-        (await self.wait_for_buttons(panel=scope["draft_panel"])).children[0].click()
-        (await self.wait_for_buttons(panel=scope["review_panel"])).children[0].click()
-        await asyncio.wait_for(scope["review_task"], 5)
+        await self.approve_both_stages(scope)
         self.assertEqual(batches, ["first", "latest"])
         self.assertEqual(self.model.call_count, 3)
 
+    async def test_changed_rca_during_search_only_sends_new_draft(self):
+        started, release = Event(), Event()
+
+        def search(causes):
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError("검색 대기 시간 초과")
+            return self.evidence(causes)
+
+        self.enterContext(patch.dict(self.code, retrieve_evidence=search))
+        scope = self.start_notebook_review(batch="old")
+        old = scope["review_task"]
+        try:
+            self.assertTrue(await asyncio.to_thread(started.wait, 3))
+            scope["rca"] = dict(scope["rca"], batch="new")
+            exec(self.start_review_cell, scope)
+            with self.assertRaises(asyncio.CancelledError):
+                await old
+        finally:
+            release.set()
+
+        await self.approve_both_stages(scope)
+        drafts = [call.args[2]["batch"] for call in self.model.call_args_list
+                  if call.args[0] is self.code["CapaDraft"]]
+        self.assertEqual(drafts, ["new"])
+
     async def test_examples_regenerate_only_rejected_stage_then_approve(self):
+        search = Mock(side_effect=self.evidence)
+        self.enterContext(patch.dict(self.code, retrieve_evidence=search))
         run = self.start_review_task()
         first = await self.wait_for_buttons(panel=self.draft_panel)
         first.children[1].click()
         revised = await self.wait_for_buttons(first, panel=self.draft_panel)
         revised.children[0].click()
         example = await self.wait_for_buttons()
-        self.assertIn("가상 예시", self.panel.children[0].value)
+        self.assertIn("유효성 평가 결과", self.panel.children[0].value)
+        self.assertIn("판정 근거", self.panel.children[1].value)
         self.assertIn("가상 실행 3", self.panel.children[1].value)
         example.children[1].click()
         example.children[0].click()
@@ -181,27 +247,118 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("가상 관찰 4", self.panel.children[1].value)
         replacement.children[0].click()
         result = await asyncio.wait_for(run, 5)
+        search.assert_called_once()
+        self.effectiveness_search.assert_called_once_with({
+            ("R1", "CA"): "CA 2", ("R1", "PA"): "PA 2", ("R2", "CA"): "CA 2", ("R2", "PA"): "PA 2",
+        })
         calls = self.model.call_args_list
         self.assertEqual([call.args[0].__name__ for call in calls],
                          ["CapaDraft", "CapaDraft", "ExamplePlans", "ExamplePlans"])
         self.assertEqual(set(calls[1].args[3]["CA 초안"]), {"CA 1"})
         self.assertEqual(calls[2].args[2], calls[3].args[2])
-        self.assertEqual(set(calls[3].args[3]["실행 내용 예시"]), {"가상 실행 3"})
+        rejected = calls[3].args[3]
+        self.assertTrue(all({"승인 조치", "채택 원인"} <= row.keys() for row in calls[3].args[2]))
+        display_only = {"생성 근거", "원본 확인", "평가 방법의 문서 근거", "평가 근거 원본 확인"}
+        self.assertTrue(all(display_only.isdisjoint(row) for row in calls[3].args[2]))
+        self.assertTrue(display_only <= set(result.columns))
+        self.assertEqual(set(rejected.columns), set(result.columns) - display_only - {"승인 조치", "채택 원인"})
+        self.assertEqual(set(rejected["실행 내용 예시"]), {"가상 실행 3"})
         self.assertEqual(set(result["승인 조치"]), {"CA 2", "PA 2"})
         self.assertEqual(set(result["관찰 결과 예시"]), {"가상 관찰 4"})
         self.assertEqual(set(result["기록 구분"]), {"가상 예시"})
-        self.assertNotIn("예시 적합성 판정", result)
+        self.assertEqual(list(result["유효성 판정"]), ["유효", "미흡", "유효", "미흡"])
+        self.assertIn("1건이 조건을 충족하지 못했습니다", result.iloc[1]["판정 근거"])
         self.assertEqual(list(zip(result["원인 ID"], result["조치 코드"])),
                          [("R1", "CA"), ("R1", "PA"), ("R2", "CA"), ("R2", "PA")])
-        self.assertEqual(self.panel.children[0].value, "검토 완료 · 실행 계획과 가상 예시 승인")
+        self.assertEqual(self.panel.children[0].value, "검토 완료 · 가상 수행 기록과 유효성 평가 결과 승인")
+
+    async def test_effectiveness_citations_are_action_specific_and_retryable(self):
+        def evidence(actions):
+            hits = self.evidence(actions)
+            ca_hits = hits[("R1", "CA")]
+            ca_hits.append(dict(ca_hits[0], id="warned-table", warning="원본 표 확인 필요"))
+            ca_hits[0]["clause_context"] = [{"id": "parent-only", "text": "설비 점검"}]
+            hits[("R1", "PA")][0]["warning"] = "원본 표 확인 필요"
+            return hits
+
+        def respond(schema, prompt, payload, rejected=None):
+            reply = self.respond(schema, prompt, payload, rejected)
+            if schema is self.code["ExamplePlans"] and "직전 인용 오류" not in payload[0]:
+                reply.actions[0].criterion_sentence_ids = [payload[2]["평가용 검색 구절"][0]["인용 ID"], "warned-table"]
+            return reply
+
+        self.effectiveness_search.side_effect = evidence
+        self.model.side_effect = respond
+        run = self.start_review_task()
+        (await self.wait_for_buttons(panel=self.draft_panel)).children[0].click()
+        failed = await self.wait_for_buttons()
+        self.assertTrue(failed.children[0].disabled)
+        message = self.panel.children[1].value
+        self.assertIn("R1 시정조치(CA)의 평가 방법", message)
+        self.assertIn("이 조치의 2차 평가용 검색 결과에 없습니다.", message)
+        self.assertIn("warned-table · 인용 구절에 ‘원본 표 확인 필요’", message)
+        self.assertIn("같은 검색 결과로 2차 평가안 전체를 다시 작성합니다. 1차 승인은 유지됩니다.", message)
+        first_payload = self.model.call_args.args[2]
+        candidate, = first_payload[0]["평가용 검색 구절"]
+        self.assertEqual(candidate["상위 조항"], ["설비 점검"])
+        self.assertEqual(candidate["원문"], "교체 이력을 기록한다.")
+        self.assertEqual(first_payload[1]["평가용 검색 구절"], [])
+        serialized = json.dumps(first_payload, ensure_ascii=False)
+        for display_id in ("parent-only", "warned-table", "R1-doc"):
+            self.assertNotIn(display_id, serialized)
+        failed.children[1].click()
+        (await self.wait_for_buttons(failed)).children[0].click()
+        result = await asyncio.wait_for(run, 5)
+        self.effectiveness_search.assert_called_once()
+        retry_payload = self.model.call_args.args[2]
+        self.assertEqual(retry_payload[1:], first_payload[1:])
+        self.assertEqual(retry_payload[0], {**first_payload[0], "직전 인용 오류": [
+            first_payload[2]["평가용 검색 구절"][0]["인용 ID"], "warned-table"]})
+        self.assertIn("R1-doc", result.iloc[0]["생성 근거"])
+        self.assertIn("교체 이력을 기록한다.", result.iloc[0]["평가 방법의 문서 근거"])
+        self.assertIn("example.md · 3. 점검", result.iloc[0]["평가 방법의 문서 근거"])
+        self.assertIn("직접 인용할 문서 근거 없음", result.iloc[1]["평가 방법의 문서 근거"])
+        self.assertIn("원본 표 확인 필요", result.iloc[1]["평가 근거 원본 확인"])
+
+    def test_incomplete_and_invalid_example_counts(self):
+        draft = self.code["generate_capa_draft"](self.code["rca"])
+        for observed, met, expected in [(0, 0, "판단 보류"), (8, 8, "판단 보류"), (8, 7, "미흡"), (8, 9, None)]:
+            with self.subTest(observed=observed, met=met):
+                def respond(*args):
+                    reply = self.respond(*args)
+                    reply.actions[0].observed_count = observed
+                    reply.actions[0].met_count = met
+                    return reply
+
+                self.model.side_effect = respond
+                if expected is None:
+                    with self.assertRaisesRegex(ValueError, "R1 CA의 충족 건수"):
+                        self.code["describe_approved_actions"](draft)
+                else:
+                    result = self.code["describe_approved_actions"](draft)
+                    self.assertEqual(result.iloc[0]["유효성 판정"], expected)
+
+    async def test_display_retry_reuses_generated_frame_until_rejected(self):
+        render = Mock(side_effect=[RuntimeError("표시 오류"), "<p>기존 평가</p>", "<p>수정 평가</p>"])
+        self.enterContext(patch.dict(self.code, render_effectiveness_review=render))
+        run = self.start_review_task()
+        (await self.wait_for_buttons(panel=self.draft_panel)).children[0].click()
+        failed = await self.wait_for_buttons()
+        self.assertTrue(failed.children[0].disabled)
+        self.assertIn("표시 오류", self.panel.children[1].value)
+        failed.children[1].click()
+        recovered = await self.wait_for_buttons(failed)
+        self.assertIs(render.call_args_list[0].args[0], render.call_args_list[1].args[0])
+        self.assertEqual(self.model.call_count, 2)
+        recovered.children[1].click()
+        (await self.wait_for_buttons(recovered)).children[0].click()
+        result = await asyncio.wait_for(run, 5)
+        self.assertEqual(self.model.call_count, 3)
+        self.effectiveness_search.assert_called_once()
+        self.assertEqual(set(result["관찰 결과 예시"]), {"가상 관찰 3"})
 
     async def test_plan_generation_retry_keeps_approved_draft(self):
-        def fail_first_plan(schema, prompt, payload, rejected=None):
-            if self.model.call_count == 2:
-                raise RuntimeError("계획 생성 실패")
-            return self.respond(schema, prompt, payload)
-
-        self.model.side_effect = fail_first_plan
+        self.fail_model_call(2, "계획 생성 실패")
         run = self.start_review_task()
         first = await self.wait_for_buttons(panel=self.draft_panel)
         first.children[0].click()
@@ -215,10 +372,7 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.model.call_args_list[1], self.model.call_args_list[2])
 
     async def test_failed_generation_can_retry(self):
-        self.model.side_effect = [RuntimeError("연결 실패"), self.code["CapaDraft"](actions=[
-            {"cause_id": "R1", "ca": "시정", "pa": "예방",
-             "ca_basis": {"reason": "시정 근거", "sentence_ids": []},
-             "pa_basis": {"reason": "예방 근거", "sentence_ids": []}}])]
+        self.fail_model_call(1, "연결 실패")
         report = {"rc_verdict": [self.code["rca"]["rc_verdict"][0]]}
         run = asyncio.create_task(self.code["review_stage"](
             self.panel, "초안", lambda rejected: self.code["generate_capa_draft"](report, rejected=rejected)
@@ -231,10 +385,15 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         recovered.children[0].click()
         result = await asyncio.wait_for(run, 5)
         self.assertEqual(list(result["원인 ID"]), ["R1"])
+        self.assertEqual(self.model.call_args_list[0], self.model.call_args_list[1])
 
     async def test_no_adopted_cause_finishes_without_model_call(self):
-        result = await self.code["review_capa"](self.draft_panel, self.panel, {"rc_verdict": []})
+        report = {"rc_verdict": []}
+        with patch.dict(self.code, retrieve_evidence=Mock(side_effect=AssertionError("unexpected search"))):
+            direct = self.code["generate_capa_draft"](report)
+            result = await self.code["review_capa"](self.draft_panel, self.panel, report)
         self.assertTrue(result.empty)
+        self.assertTrue(result.equals(direct))
         self.model.assert_not_called()
         self.assertEqual(self.draft_panel.children[0].value, "채택된 원인이 없습니다.")
 
@@ -244,47 +403,88 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             self.code["Basis"](reason="   ", sentence_ids=[])
 
+    def test_duplicate_approved_cause_ids_stop_before_plan_request(self):
+        row = {"원인 ID": "R1", "채택 원인": "원인", "CA 초안": "시정 A", "PA 초안": "예방 A", "RCA 검증 근거": "기록"}
+        draft = self.code["pd"].DataFrame([row, {**row, "CA 초안": "시정 B", "PA 초안": "예방 B"}])
+        with self.assertRaisesRegex(ValueError, "중복"):
+            self.code["describe_approved_actions"](draft)
+        self.model.assert_not_called()
+
+    def test_pa_reference_alone_displays_missing_direct_evidence(self):
+        hit, = self.evidence(["R1"])["R1"]
+        basis = self.code["Basis"](reason="확대 적용 검토", sentence_ids=[], reference_ids=[hit["id"]])
+        text = self.code["format_basis"](basis, {hit["id"]: hit}, "R1", "PA")
+        self.assertEqual(text.splitlines()[0], "직접 인용할 문서 근거 없음")
+        self.assertIn("예방조치 참고 사례 [", text)
+        self.assertIn(hit["text"], text)
+        self.assertIn(basis.reason, text)
+
     def test_citations_belong_to_the_cause_and_match_the_passage(self):
         report = self.code["rca"]
         draft = self.code["generate_capa_draft"](report)
         self.assertIn("example.md · 3. 점검", draft.iloc[0]["CA 생성 근거"])
         self.assertIn("직접 인용할 문서 근거 없음", draft.iloc[0]["PA 생성 근거"])
         self.assertEqual(draft.iloc[0]["RCA 검증 근거"], report["rc_verdict"][0]["검증 근거"])
-        response = self.respond(*self.model.call_args.args)
-        self.model.side_effect = None
-        self.model.return_value = response
         for invalid in ["R2-doc", "교체"]:
-            response.actions[0].ca_basis.sentence_ids = [invalid]
+            self.use_invalid_citation(invalid)
             with self.assertRaisesRegex(ValueError, "검색 원문"):
                 self.code["generate_capa_draft"](report)
 
     async def test_invalid_citation_retries_the_draft_before_approval(self):
-        def respond(schema, prompt, payload, rejected=None):
-            response = self.respond(schema, prompt, payload, rejected)
-            if self.model.call_count == 1:
-                response.actions[0].ca_basis.sentence_ids = ["R2-doc"]
+        def evidence(causes):
+            hits = self.evidence(causes)
+            parent = {"id": "KGMP-p149-s20", "location": "PDF 149쪽",
+                      "warning": "쪽 경계 원문 확인 필요 (PDF 149쪽 · PDF 150쪽)"}
+            hits["R1"].append(dict(hits["R1"][0], id="KGMP-p150-s15", clause_context=[parent]))
+            return hits
+
+        def invoke(messages, *, config):
+            prompt, payload = messages[0][1], json.loads(messages[1][1])
+            schema = self.code[config["run_name"]]
+            response = self.model(schema, prompt, payload)
+            if schema is self.code["CapaDraft"]:
+                feedback = payload.get("직전 인용 오류")
+                response.actions[0].ca_basis.sentence_ids = [] if feedback else ["R2-doc", "KGMP-p150-s15"]
             return response
 
-        self.model.side_effect = respond
+        chat_model = Mock()
+        invoke_model = chat_model.return_value.with_structured_output.return_value.invoke
+        invoke_model.side_effect = invoke
+        self.enterContext(patch.dict(self.code, ChatOpenAI=chat_model, request_actions=self.request_actions,
+                                     retrieve_evidence=evidence))
         run = self.start_review_task()
         failed = await self.wait_for_buttons(panel=self.draft_panel)
         self.assertTrue(failed.children[0].disabled)
-        self.assertIn("R2-doc", self.draft_panel.children[1].value)
+        message = self.draft_panel.children[1].value
+        self.assertIn("R2-doc · R1의 검색 결과에 이 ID의 구절이 없습니다.", message)
+        self.assertIn("KGMP-p150-s15 · 상위 항목 KGMP-p149-s20에 ‘쪽 경계 원문 확인 필요 (PDF 149쪽 · PDF 150쪽)’", message)
+        self.assertIn("다시 시도하면 해당 단계의 인용을 다시 검토합니다", message)
         failed.children[0].click()
         self.assertFalse(run.done())
         failed.children[1].click()
         recovered = await self.wait_for_buttons(failed, panel=self.draft_panel)
+        first, second = [call.args[0] for call in invoke_model.call_args_list]
+        original = json.loads(first[1][1])
+        self.assertEqual([hit["id"] for hit in original["원인별 검색 구절"]["R1"]], ["R1-doc"])
+        self.assertNotIn("직전 인용 오류", original)
+        retry = json.loads(second[1][1])
+        self.assertEqual(retry.pop("직전 인용 오류"), {
+            "원인 ID": "R1", "조치 코드": "CA", "조치안": "CA 1", "필드": "sentence_ids",
+            "잘못 쓴 ID": ["R2-doc", "KGMP-p150-s15"], "허용 ID": ["R1-doc"],
+        })
+        self.assertEqual(retry, original)
+        self.assertIn("빈 목록", second[0][1])
         self.assertFalse(recovered.children[0].disabled)
         recovered.children[0].click()
         final_buttons = await self.wait_for_buttons()
         final_buttons.children[0].click()
         result = await asyncio.wait_for(run, 5)
         self.assertEqual(result["승인 조치"].tolist(), ["CA 2", "PA 2", "CA 2", "PA 2"])
-        self.assertIn("교체 이력을 기록한다.", result.iloc[0]["생성 근거"])
+        self.assertIn("직접 인용할 문서 근거 없음", result.iloc[0]["생성 근거"])
 
     def test_unresolved_table_is_a_review_note_and_cannot_be_cited(self):
-        def evidence(causes, report):
-            hits = self.evidence(causes, report)
+        def evidence(causes):
+            hits = self.evidence(causes)
             for items in hits.values():
                 items.append({"id": "partial-table", "source": "KGMP.pdf", "location": "PDF 21쪽",
                               "kind": "KGMP", "text": "원본 표 확인 필요", "warning": "원본 표 확인 필요"})
@@ -296,14 +496,51 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
             notice = "원본 표 확인 필요 · KGMP.pdf · PDF 21쪽"
             self.assertEqual(draft.iloc[0]["원본 확인"], notice)
             self.assertNotIn(notice, draft.iloc[0]["CA 생성 근거"])
-            reply = self.respond(*self.model.call_args.args)
             plans = self.code["describe_approved_actions"](draft)
             self.assertEqual(plans["원본 확인"].tolist(), [notice] * len(plans))
-            reply.actions[0].ca_basis.sentence_ids = ["partial-table"]
-            self.model.side_effect = None
-            self.model.return_value = reply
-            with self.assertRaisesRegex(ValueError, "R1 CA.*partial-table"):
+            self.use_invalid_citation("partial-table")
+            with self.assertRaisesRegex(ValueError, "R1 CA.*partial-table · 인용 구절에 ‘원본 표 확인 필요’"):
                 self.code["generate_capa_draft"](self.code["rca"])
+
+    def test_only_warned_evidence_allows_an_uncited_draft(self):
+        def search(causes):
+            return {key: [dict(hit, warning="원본 표 확인 필요") for hit in hits]
+                    for key, hits in self.evidence(causes).items()}
+
+        with patch.dict(self.code, retrieve_evidence=search):
+            draft = self.code["generate_capa_draft"](self.code["rca"])
+        candidates = self.model.call_args.args[2]["원인별 검색 구절"]
+        self.assertEqual(candidates, {"R1": [], "R2": []})
+        for row in draft.to_dict(orient="records"):
+            self.assertIn("원본 표 확인 필요", row["원본 확인"])
+            self.assertIn("직접 인용할 문서 근거 없음", row["CA 생성 근거"])
+
+    async def test_citation_retry_preserves_rejected_draft_until_next_rejection(self):
+        def respond(*args):
+            result = self.respond(*args)
+            if self.model.call_count == 2:
+                result.actions[0].ca_basis.sentence_ids = ["R2-doc"]
+            return result
+
+        self.model.side_effect = respond
+        run = self.start_review_task()
+        first = await self.wait_for_buttons(panel=self.draft_panel)
+        first.children[1].click()
+        failed = await self.wait_for_buttons(first, panel=self.draft_panel)
+        self.assertTrue(failed.children[0].disabled)
+        failed.children[1].click()
+        repaired = await self.wait_for_buttons(failed, panel=self.draft_panel)
+        _, _, payload, rejected = self.model.call_args.args
+        self.assertEqual(payload["직전 인용 오류"]["잘못 쓴 ID"], ["R2-doc"])
+        self.assertEqual(set(rejected["CA 초안"]), {"CA 1"})
+        repaired.children[1].click()
+        revised = await self.wait_for_buttons(repaired, panel=self.draft_panel)
+        _, _, payload, rejected = self.model.call_args.args
+        self.assertNotIn("직전 인용 오류", payload)
+        self.assertEqual(set(rejected["CA 초안"]), {"CA 3"})
+        revised.children[0].click()
+        (await self.wait_for_buttons()).children[0].click()
+        await asyncio.wait_for(run, 5)
 
     async def test_invalid_rca_names_the_field_and_finishes_without_buttons(self):
         cause = self.code["rca"]["rc_verdict"][0]
@@ -318,6 +555,8 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         ]
         for report, field in cases:
             with self.subTest(field=field):
+                with self.assertRaisesRegex(ValueError, field):
+                    self.code["generate_capa_draft"](report)
                 result = await asyncio.wait_for(self.code["review_capa"](self.draft_panel, self.panel, report), 5)
                 self.assertIsNone(result)
                 self.assertEqual(len(self.draft_panel.children), 1)

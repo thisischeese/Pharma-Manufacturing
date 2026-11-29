@@ -20,7 +20,7 @@ from time import perf_counter
 from kordoc import KordocClient, KordocConfig, KordocError, ParseResult
 from pypdf import PdfReader, PdfWriter
 from capa_passages import pdf_passages, sentences
-from capa_sources import CORPUS, KGMP, ROOT, fingerprints, source_files
+from capa_sources import CORPUS, ROOT, fingerprints, source_files
 
 
 DEFAULT_ITERATIONS = 50
@@ -61,18 +61,17 @@ def validate_sample(result: ParseResult) -> None:
 
 
 def benchmark(
-    path: Path, iterations: int, config: KordocConfig, *, sample: bool = False
+    client: KordocClient, path: Path, iterations: int, *, sample: bool = False
 ) -> None:
     input_bytes = path.stat().st_size
-    with KordocClient(config) as client:
-        engine_version = client.worker_info()[0]["version"]
-        result, first_ms = measure_parse(client, path)
-        if sample:
-            validate_sample(result)
+    engine_version = client.worker_info()[0]["version"]
+    result, first_ms = measure_parse(client, path)
+    if sample:
+        validate_sample(result)
 
-        for _ in range(WARMUP_RUNS):
-            measure_parse(client, path)
-        times = sorted(measure_parse(client, path)[1] for _ in range(iterations))
+    for _ in range(WARMUP_RUNS):
+        measure_parse(client, path)
+    times = sorted(measure_parse(client, path)[1] for _ in range(iterations))
 
     total_ms = sum(times)
     p95_ms = times[ceil(iterations * 0.95) - 1]
@@ -91,81 +90,84 @@ def benchmark(
     print(f"직렬 처리량 {iterations * 1_000 / total_ms:.1f} 문서/초")
 
 
-def generate_hwpx(node, source: Path | str, output: Path, *, markdown: str | None = None) -> None:
-    run(
-        [node, ENGINE_CLI, "generate", source, "--plain", "--silent", "-o", output],
-        input=markdown,
-        encoding="utf-8",
-        check=True,
-    )
+def kgmp_chunks(client: KordocClient, path: Path) -> tuple[list[dict], int]:
+    source = path.relative_to(ROOT).as_posix()
+    pages = PdfReader(path).pages
+    if not pages:
+        raise ValueError("KGMP PDF에서 페이지별 본문을 추출하지 못했습니다.")
+    chunks = []
+    appendix = ""
+    # 페이지를 먼저 나누어 인접한 쪽의 표·본문이 한 출처로 합쳐지지 않게 한다.
+    for page_number, page in enumerate(pages, 1):
+        location = f"PDF {page_number}쪽"
+        writer = PdfWriter()
+        writer.add_page(page)
+        buffer = BytesIO()
+        writer.write(buffer)
+        parsed = client.parse_bytes(buffer.getvalue(), ocr=False, images=False, tables=True)
+        parsed.raise_for_error()
+        text = (parsed.markdown or "").strip()
+        if not text:
+            raise ValueError(f"KGMP {location}에서 본문을 추출하지 못했습니다.")
+        title = re.search(r"(?m)^[# ]*(\[별표 [\d의]+\])(?:\s*\n+\s*| +)[# ]*([^\n]+)", text)
+        if title and len(re.findall(r"(?m)^[# ]*\[별표 ", text)) == 1:
+            appendix = re.sub(r"</?u>", "", " ".join(title.groups()))
+        passages = list(pdf_passages(parsed.blocks))
+        if not passages:
+            raise ValueError(f"KGMP {location}에서 인용할 본문을 찾을 수 없습니다.")
+        for index, (passage, heading, warning) in enumerate(passages, 1):
+            chunks.append({
+                "id": f"KGMP-p{page_number}-s{index}", "kind": "KGMP",
+                "source": source, "location": location, "heading": heading,
+                "scope": appendix, "text": passage, "warning": warning,
+            })
+    return chunks, len(pages)
 
 
-def build_corpus(config, node, temp_dir):
+def sop_chunks(path: Path):
+    markdown = path.read_text(encoding="utf-8")
+    sections = re.split(r"(?m)^## (.+)$", markdown)
+    if len(sections) == 1:
+        raise ValueError(f"{path.name}에서 SOP 절을 찾을 수 없습니다.")
+    source = path.relative_to(ROOT).as_posix()
+    scope = sections[0].strip()
+    section_pairs = zip(sections[1::2], sections[2::2], strict=True)
+    for number, (heading, body) in enumerate(section_pairs, 1):
+        heading = heading.strip()
+        for index, sentence in enumerate(sentences(body), 1):
+            yield {
+                "id": f"{path.stem}-{number}-s{index}", "kind": "합성 SOP",
+                "source": source, "location": heading, "heading": heading,
+                "scope": scope, "text": sentence, "warning": "",
+            }
+
+
+def build_corpus(client: KordocClient) -> None:
     paths = source_files()
     sources = fingerprints(paths)
-    chunks = []
-    with KordocClient(config) as client:
-        appendix = ""
-        # 페이지를 먼저 나누어 인접한 쪽의 표·본문이 한 출처로 합쳐지지 않게 한다.
-        for page_number, page in enumerate(PdfReader(KGMP).pages, 1):
-            writer = PdfWriter()
-            writer.add_page(page)
-            buffer = BytesIO()
-            writer.write(buffer)
-            parsed = client.parse_bytes(buffer.getvalue(), ocr=False, images=False, tables=True)
-            parsed.raise_for_error()
-            text = (parsed.markdown or "").strip()
-            if not text:
-                raise ValueError(f"KGMP PDF {page_number}쪽에서 본문을 추출하지 못했습니다.")
-            title = re.search(r"(?m)^[# ]*(\[별표 [\d의]+\])(?:\s*\n+\s*| +)[# ]*([^\n]+)", text)
-            if title and len(re.findall(r"(?m)^[# ]*\[별표 ", text)) == 1:
-                appendix = re.sub(r"</?u>", "", " ".join(title.groups()))
-            passages = list(pdf_passages(parsed.blocks))
-            if not passages:
-                raise ValueError(f"KGMP PDF {page_number}쪽에서 인용할 본문을 찾을 수 없습니다.")
-            for index, (passage, heading, warning) in enumerate(passages, 1):
-                chunks.append({"id": f"KGMP-p{page_number}-s{index}", "kind": "KGMP",
-                               "source": KGMP.relative_to(ROOT).as_posix(), "location": f"PDF {page_number}쪽",
-                               "heading": heading, "scope": appendix, "text": passage, "warning": warning})
-        if not chunks:
-            raise ValueError("KGMP PDF에서 페이지별 본문을 추출하지 못했습니다.")
-        for path in paths[1:]:
-            # 4.22.0은 Markdown을 generate의 입력으로 받는다.
-            hwpx = temp_dir / (path.stem + ".hwpx")
-            generate_hwpx(node, path, hwpx)
-            sop = client.parse(hwpx, ocr=False)
-            sop.raise_for_error()
-            markdown = re.sub(r"\\([_*~])", r"\1", sop.markdown or "")
-            if markdown.split() != path.read_text(encoding="utf-8").split():
-                raise ValueError(f"{path.name}의 파싱 결과가 원문과 다릅니다.")
-            sections = re.split(r"(?m)^## (.+)$", markdown)
-            if len(sections) == 1:
-                raise ValueError(f"{path.name}에서 SOP 절을 찾을 수 없습니다.")
-            for number, (heading, body) in enumerate(zip(sections[1::2], sections[2::2]), 1):
-                for index, sentence in enumerate(sentences(body), 1):
-                    chunks.append({"id": f"{path.stem}-{number}-s{index}", "kind": "합성 SOP",
-                                   "source": path.relative_to(ROOT).as_posix(), "location": heading.strip(),
-                                   "heading": heading.strip(), "scope": sections[0].strip(),
-                                   "text": sentence, "warning": ""})
+    kgmp, *sops = paths
+    chunks, page_count = kgmp_chunks(client, kgmp)
+    for path in sops:
+        chunks.extend(sop_chunks(path))
     if sources != fingerprints(source_files()):
         raise ValueError("파싱 중에 원문이 변경되었습니다. 다시 실행하세요.")
     CORPUS.parent.mkdir(exist_ok=True)
     with NamedTemporaryFile("w", encoding="utf-8", dir=CORPUS.parent, delete=False) as target:
         json.dump({"sources": sources, "chunks": chunks}, target, ensure_ascii=False)
     Path(target.name).replace(CORPUS)
-    print(f"CAPA 검색 자료 생성 · KGMP 본문 {len({c['location'] for c in chunks if c['kind'] == 'KGMP'})}쪽 · "
-          f"SOP {len(paths) - 1}개 · 구절 {len(chunks)}개 · {CORPUS.relative_to(ROOT)}")
+    print(f"CAPA 검색 자료 생성 · KGMP 본문 {page_count}쪽 · "
+          f"SOP {len(sops)}개 · 구절 {len(chunks)}개 · {CORPUS.relative_to(ROOT)}")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("file", type=Path, nargs="?", help="개별 측정 문서. 생략하면 샘플 검사 후 CAPA 검색 자료 생성")
     parser.add_argument(
-        "--iterations", type=int, default=DEFAULT_ITERATIONS,
-        help="워밍업 이후 측정 횟수 (기본 %(default)s회)",
+        "--iterations", type=int,
+        help=f"성능 측정을 실행할 횟수 (개별 문서 지정 시 기본 {DEFAULT_ITERATIONS}회)",
     )
     args = parser.parse_args()
-    if args.iterations < 1:
+    if args.iterations is not None and args.iterations < 1:
         parser.error("--iterations에는 1 이상의 정수를 입력하세요.")
 
     node = which("node")
@@ -178,15 +180,24 @@ def main() -> None:
         )
     config = KordocConfig(node=node, cli=ENGINE_CLI)
 
-    if args.file is not None:
-        benchmark(args.file, args.iterations, config)
-        return
+    with KordocClient(config) as client:
+        if args.file is not None:
+            benchmark(client, args.file, args.iterations or DEFAULT_ITERATIONS)
+            return
 
-    with TemporaryDirectory(prefix="kordoc-test-") as directory:
-        sample_path = Path(directory) / "sample.hwpx"
-        generate_hwpx(node, "-", sample_path, markdown=SAMPLE_MARKDOWN)
-        benchmark(sample_path, args.iterations, config, sample=True)
-        build_corpus(config, node, Path(directory))
+        with TemporaryDirectory(prefix="kordoc-test-") as directory:
+            sample_path = Path(directory) / "sample.hwpx"
+            run(
+                [node, ENGINE_CLI, "generate", "-", "--plain", "--silent", "-o", sample_path],
+                input=SAMPLE_MARKDOWN, encoding="utf-8", check=True,
+            )
+            if args.iterations is None:
+                sample = client.parse(sample_path, ocr=False)
+                sample.raise_for_error()
+                validate_sample(sample)
+            else:
+                benchmark(client, sample_path, args.iterations, sample=True)
+        build_corpus(client)
 
 
 if __name__ == "__main__":
