@@ -40,11 +40,12 @@ CAPA 노트북은 첫 셀에 실행 환경을 표시하고 저장소 루트의 `
 
 추적을 켜고 같은 배치를 다시 실행하면 4.1에서 채택 원인의 CA·PA 초안을 요청해 새 트레이스를 기록합니다. 노트북에는 진행 중인 초안·계획·승인 상태가 유지됩니다.
 
-## Kordoc 파싱 테스트
+## Kordoc 검색 자료 생성과 테스트
 
 Node.js 20 이상에서 저장소 루트의 터미널로 실행합니다.
 
 ```bash
 npm install --no-save --no-package-lock kordoc@4.22.0
-uv run --script scripts/test_kordoc.py --iterations 1
+uv run --link-mode copy --script scripts/build_kordoc_corpus.py --iterations 1
+uv run --locked python -m unittest discover -s scripts -v
 ```

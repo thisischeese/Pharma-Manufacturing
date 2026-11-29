@@ -6,9 +6,11 @@ requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.28.1",
     "ipykernel>=7.4.0",
+    "ipywidgets>=8.1.9",
     "jsonschema>=4.26.0",
     "jupyter>=1.1.1",
     "koreanize-matplotlib>=0.1.1",
+    "langchain-openai>=1.8.5",
     "langgraph==1.2.12",
     "langsmith>=0.16.2",
     "matplotlib>=3.11.2",
