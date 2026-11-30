@@ -25,6 +25,7 @@ from capa_sources import CORPUS, ROOT, fingerprints, source_files
 
 DEFAULT_ITERATIONS = 50
 WARMUP_RUNS = 5
+ENGINE_VERSION = "4.22.0"
 ENGINE_CLI = ROOT / "node_modules/kordoc/dist/cli.js"
 SAMPLE_TITLE = "kordoc 변환 테스트"
 SAMPLE_BODY = "한글 본문이 정상적으로 추출됩니다."
@@ -173,11 +174,14 @@ def main() -> None:
     node = which("node")
     if node is None:
         raise FileNotFoundError("Node.js 20 이상을 설치하세요.")
-    if not ENGINE_CLI.is_file():
-        raise FileNotFoundError(
-            "저장소 루트에서 다음 명령으로 kordoc 엔진을 설치하세요. "
-            "npm install --no-save --no-package-lock kordoc@4.22.0"
-        )
+    manifest = ENGINE_CLI.parents[1] / "package.json"
+    if not (ENGINE_CLI.is_file() and manifest.is_file()
+            and json.loads(manifest.read_text(encoding="utf-8")).get("version") == ENGINE_VERSION):
+        npm = which("npm")
+        if npm is None:
+            raise FileNotFoundError("kordoc 엔진을 설치하려면 npm이 필요합니다.")
+        run([npm, "install", "--no-save", "--no-package-lock", f"kordoc@{ENGINE_VERSION}"],
+            cwd=ROOT, check=True)
     config = KordocConfig(node=node, cli=ENGINE_CLI)
 
     with KordocClient(config) as client:

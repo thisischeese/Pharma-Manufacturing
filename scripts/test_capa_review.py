@@ -126,7 +126,8 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         scope = self.start_notebook_review()
         first, second = scope["draft_panel"], scope["review_panel"]
         self.assertIsNot(first, second)
-        scope["display"].assert_called_once_with(first, second)
+        scope["display"].assert_called_once_with(scope["review_view"])
+        self.assertEqual(scope["review_view"].children, (first, second))
         buttons = await self.wait_for_buttons(panel=first)
         self.assertFalse(second.children)
         self.assertEqual(self.model.call_count, 1)
@@ -183,6 +184,7 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         scope = self.start_notebook_review(batch="first")
         try:
             self.assertTrue(await asyncio.to_thread(started.wait, 3))
+            self.assertEqual(scope["draft_panel"].children[0].value, "CA·PA 초안 작성 중…")
             first = scope["review_task"]
             exec(self.start_review_cell, scope)
             self.assertIs(scope["review_task"], first)
@@ -217,6 +219,7 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         old = scope["review_task"]
         try:
             self.assertTrue(await asyncio.to_thread(started.wait, 3))
+            self.assertEqual(scope["draft_panel"].children[0].value, "근거 검색 중…")
             scope["rca"] = dict(scope["rca"], batch="new")
             exec(self.start_review_cell, scope)
             with self.assertRaises(asyncio.CancelledError):
@@ -375,7 +378,8 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         self.fail_model_call(1, "연결 실패")
         report = {"rc_verdict": [self.code["rca"]["rc_verdict"][0]]}
         run = asyncio.create_task(self.code["review_stage"](
-            self.panel, "초안", lambda rejected: self.code["generate_capa_draft"](report, rejected=rejected)
+            self.panel, "초안", lambda rejected: self.code["generate_capa_draft"](report, rejected=rejected),
+            self.code["widgets"].Label(), "초안 작성 중…",
         ))
         failed = await self.wait_for_buttons()
         self.assertTrue(failed.children[0].disabled)

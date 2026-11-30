@@ -128,17 +128,25 @@ def mark_page_boundaries(chunks):
 @lru_cache(maxsize=1)
 def _embedding_model():
     from sentence_transformers import SentenceTransformer
+    from transformers.utils import logging as model_logging
 
     options = dict(revision=MODEL_REVISION, cache_folder=str(ROOT / ".cache/huggingface"))
+    show_progress = model_logging.is_progress_bar_enabled()
+    if show_progress:
+        model_logging.disable_progress_bar()
     try:
-        return SentenceTransformer(MODEL_ID, local_files_only=True, **options)
-    except OSError:
-        return SentenceTransformer(MODEL_ID, **options)
+        try:
+            return SentenceTransformer(MODEL_ID, local_files_only=True, **options)
+        except OSError:
+            return SentenceTransformer(MODEL_ID, **options)
+    finally:
+        if show_progress:
+            model_logging.enable_progress_bar()
 
 
-def _encode(texts, prefix, *, show_progress=False):
+def _encode(texts, prefix):
     return _embedding_model().encode(
-        texts, prompt=prefix, normalize_embeddings=True, convert_to_numpy=True, show_progress_bar=show_progress
+        texts, prompt=prefix, normalize_embeddings=True, convert_to_numpy=True, show_progress_bar=False
     )
 
 
@@ -158,9 +166,9 @@ def _passage_embeddings(chunks):
         pass
     except PermissionError:
         # 캐시를 읽을 수 없으면 이번 Qdrant 적재에 쓸 벡터를 다시 계산한다.
-        return _encode(texts, PASSAGE_PREFIX, show_progress=True)
+        return _encode(texts, PASSAGE_PREFIX)
 
-    embeddings = _encode(texts, PASSAGE_PREFIX, show_progress=True)
+    embeddings = _encode(texts, PASSAGE_PREFIX)
     try:
         cache.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=cache.parent) as directory:

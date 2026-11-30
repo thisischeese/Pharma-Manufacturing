@@ -36,10 +36,9 @@ CAPA 노트북의 ‘RCA 입력’ 셀에 원인 판정 자료를 넣고 위에�
 
 `notebooks/CAPA.ipynb`의 근거 검색은 프로젝트 `.env`의 `QDRANT_URL`과 `QDRANT_API_KEY`를 사용합니다. 첫 검색에서 KGMP와 합성 SOP의 구절, 출처, 임베딩을 Qdrant에 저장합니다. 최초 적재에는 컬렉션과 색인을 생성하고 포인트를 쓸 수 있는 키가 필요합니다. 같은 자료는 다음 실행에서 기존 컬렉션을 조회합니다. 원문을 갱신하고 검색 자료를 다시 빌드하면 변경된 구절에 맞춰 새 컬렉션을 사용합니다.
 
-Node.js 20 이상에서 저장소 루트의 터미널로 실행합니다.
+Node.js 20 이상과 npm이 설치된 환경에서 저장소 루트의 터미널로 실행합니다. 빌드 스크립트는 kordoc 엔진 4.22.0이 필요할 때 npm으로 자동 설치합니다.
 
 ```bash
-npm install --no-save --no-package-lock kordoc@4.22.0
 uv run --link-mode copy --script scripts/build_kordoc_corpus.py
 uv run --locked python -m unittest discover -s scripts -v
 ```
