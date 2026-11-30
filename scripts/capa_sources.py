@@ -13,8 +13,7 @@ from tempfile import TemporaryDirectory
 
 
 ROOT = Path(__file__).resolve().parents[1]
-KGMP = ROOT / "data/KGMP/의약품 제조 및 품질관리에 관한 규정(식품의약품안전처고시)(제2024-87호)(20241230).pdf"
-CORPUS = ROOT / ".cache/capa-kordoc-v4.json"
+CORPUS = ROOT / ".cache/capa-kordoc-v5.json"
 BUILD_COMMAND = "uv run --link-mode copy --script scripts/build_kordoc_corpus.py"
 MODEL_ID = "intfloat/multilingual-e5-small"
 MODEL_REVISION = "614241f622f53c4eeff9890bdc4f31cfecc418b3"
@@ -29,10 +28,13 @@ _REQUIREMENT = re.compile(
 
 
 def source_files():
+    pdfs = sorted((ROOT / "data/KGMP").glob("*.pdf"))
+    if not pdfs:
+        raise FileNotFoundError("data/KGMP에서 PDF 원문을 찾을 수 없습니다.")
     sops = sorted((ROOT / "data/synthetic/sop").glob("*.md"))
     if not sops:
         raise FileNotFoundError("data/synthetic/sop에서 SOP 원문을 찾을 수 없습니다.")
-    return [KGMP, *sops]
+    return [*pdfs, *sops]
 
 
 def fingerprints(paths):
@@ -90,7 +92,7 @@ def _is_section_title(text, heading, appendix_title):
 def search_passages(chunks):
     """절 이름은 본문의 검색 문맥으로 넘기고 문장 ID는 원래 값을 유지한다."""
     for (kind, _, scope), section in groupby(chunks, key=itemgetter("kind", "source", "scope")):
-        if kind != "KGMP":
+        if kind == "합성 SOP":
             yield from section
             continue
         title = previous_heading = ""
@@ -109,7 +111,7 @@ def search_passages(chunks):
 
 def mark_page_boundaries(chunks):
     for left, right in pairwise(chunks):
-        if (left["kind"] != "KGMP" or right["kind"] != "KGMP" or left["source"] != right["source"]
+        if (left["kind"] == "합성 SOP" or right["kind"] == "합성 SOP" or left["source"] != right["source"]
                 or left["location"] == right["location"]):
             continue
         end, start = left["text"].rstrip(), right["text"].lstrip()

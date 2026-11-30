@@ -44,7 +44,8 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         self.model = Mock(side_effect=self.respond)
         self.effectiveness_search = Mock(side_effect=self.evidence)
         self.enterContext(patch.dict(self.code, request_actions=self.model, retrieve_evidence=self.evidence,
-                                     retrieve_effectiveness_evidence=self.effectiveness_search))
+                                     retrieve_effectiveness_evidence=self.effectiveness_search,
+                                     verify_action_support=lambda items: dict.fromkeys(items, True)))
 
     def start_review_task(self):
         return asyncio.create_task(self.code["review_capa"](self.draft_panel, self.panel, self.code["rca"]))
@@ -69,7 +70,7 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
             for cause_id, hits in payload["원인별 검색 구절"].items():
                 actions.append({"cause_id": cause_id, "ca": f"CA {attempt}", "pa": f"PA {attempt}",
                                 "ca_basis": {"reason": "교체 이력 확인", "sentence_ids": [hits[0]["id"]] if hits else []},
-                                "pa_basis": {"reason": "RCA에 따른 제안", "sentence_ids": []}})
+                                "pa_basis": {"reason": "교체 이력 확인", "sentence_ids": [hits[0]["id"]] if hits else []}})
             return schema(actions=actions)
         self.assertIs(schema, self.code["ExamplePlans"])
         actions = [
@@ -414,20 +415,25 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
             self.code["describe_approved_actions"](draft)
         self.model.assert_not_called()
 
-    def test_pa_reference_alone_displays_missing_direct_evidence(self):
-        hit, = self.evidence(["R1"])["R1"]
-        basis = self.code["Basis"](reason="확대 적용 검토", sentence_ids=[], reference_ids=[hit["id"]])
-        text = self.code["format_basis"](basis, {hit["id"]: hit}, "R1", "PA")
-        self.assertEqual(text.splitlines()[0], "직접 인용할 문서 근거 없음")
-        self.assertIn("예방조치 참고 사례 [", text)
-        self.assertIn(hit["text"], text)
-        self.assertIn(basis.reason, text)
+    def test_pa_reference_alone_holds_pa_but_keeps_supported_ca(self):
+        def respond(*args):
+            draft = self.respond(*args)
+            for action in draft.actions:
+                action.pa_basis.reference_ids = action.pa_basis.sentence_ids
+                action.pa_basis.sentence_ids = []
+            return draft
+
+        self.model.side_effect = respond
+        draft = self.code["generate_capa_draft"](self.code["rca"])
+        self.assertEqual(set(draft["PA 초안"]), {"제안 보류"})
+        actions, _ = self.code["prepare_effectiveness_request"](draft)
+        self.assertEqual(set(actions), {("R1", "CA"), ("R2", "CA")})
 
     def test_citations_belong_to_the_cause_and_match_the_passage(self):
         report = self.code["rca"]
         draft = self.code["generate_capa_draft"](report)
         self.assertIn("example.md · 3. 점검", draft.iloc[0]["CA 생성 근거"])
-        self.assertIn("직접 인용할 문서 근거 없음", draft.iloc[0]["PA 생성 근거"])
+        self.assertIn("example.md · 3. 점검", draft.iloc[0]["PA 생성 근거"])
         self.assertEqual(draft.iloc[0]["RCA 검증 근거"], report["rc_verdict"][0]["검증 근거"])
         for invalid in ["R2-doc", "교체"]:
             self.use_invalid_citation(invalid)
@@ -483,8 +489,7 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         final_buttons = await self.wait_for_buttons()
         final_buttons.children[0].click()
         result = await asyncio.wait_for(run, 5)
-        self.assertEqual(result["승인 조치"].tolist(), ["CA 2", "PA 2", "CA 2", "PA 2"])
-        self.assertIn("직접 인용할 문서 근거 없음", result.iloc[0]["생성 근거"])
+        self.assertEqual(result["승인 조치"].tolist(), ["PA 2", "CA 2", "PA 2"])
 
     def test_unresolved_table_is_a_review_note_and_cannot_be_cited(self):
         def evidence(causes):
@@ -506,7 +511,7 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ValueError, "R1 CA.*partial-table · 인용 구절에 ‘원본 표 확인 필요’"):
                 self.code["generate_capa_draft"](self.code["rca"])
 
-    def test_only_warned_evidence_allows_an_uncited_draft(self):
+    def test_only_warned_evidence_holds_both_actions(self):
         def search(causes):
             return {key: [dict(hit, warning="원본 표 확인 필요") for hit in hits]
                     for key, hits in self.evidence(causes).items()}
@@ -517,7 +522,10 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(candidates, {"R1": [], "R2": []})
         for row in draft.to_dict(orient="records"):
             self.assertIn("원본 표 확인 필요", row["원본 확인"])
-            self.assertIn("직접 인용할 문서 근거 없음", row["CA 생성 근거"])
+            self.assertEqual(row["CA 초안"], "제안 보류")
+            self.assertEqual(row["PA 초안"], "제안 보류")
+        self.assertTrue(self.code["describe_approved_actions"](draft).empty)
+        self.effectiveness_search.assert_not_called()
 
     async def test_citation_retry_preserves_rejected_draft_until_next_rejection(self):
         def respond(*args):

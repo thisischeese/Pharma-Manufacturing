@@ -5,8 +5,10 @@
 """kordoc 파싱을 검증하고 기본 실행에서는 CAPA용 KGMP·SOP 검색 자료를 생성합니다."""
 
 import argparse
+import hashlib
 import json
 import re
+import unicodedata
 from io import BytesIO
 from math import ceil
 from pathlib import Path
@@ -91,12 +93,33 @@ def benchmark(
     print(f"직렬 처리량 {iterations * 1_000 / total_ms:.1f} 문서/초")
 
 
+PDF_DOCUMENTS = {
+    "11.+설계기반+품질고도화(QbD)+도입대비를+위한+품질심사+안내서1.pdf":
+        ("MFDS-QBD", "민원인 안내서"),
+    "ICH+Q8+,Q9+및+Q10+가이드라인+질의응답집.pdf":
+        ("MFDS-ICH-Q8-Q9-Q10", "민원인 안내서"),
+    "신약+규격설정+가이드라인(민원인안내서).pdf":
+        ("MFDS-SPEC-2020", "민원인 안내서"),
+    "의약품 제조 및 품질관리에 관한 규정(식품의약품안전처고시)(제2024-87호)(20241230).pdf":
+        ("KGMP", "GMP 고시"),
+    "의약품의 품목허가·신고·심사 규정(식품의약품안전처고시)(제2026-74호)(20261030).pdf":
+        ("MFDS-2026-74", "허가·심사 고시"),
+}
+
+
 def kgmp_chunks(client: KordocClient, path: Path) -> tuple[list[dict], int]:
     source = path.relative_to(ROOT).as_posix()
+    name = unicodedata.normalize("NFC", path.name)
+    if name in PDF_DOCUMENTS:
+        prefix, kind = PDF_DOCUMENTS[name]
+    else:
+        prefix = "PDF-" + hashlib.sha256(name.encode()).hexdigest()[:16]
+        kind = "기타 PDF"
     pages = PdfReader(path).pages
     if not pages:
         raise ValueError("KGMP PDF에서 페이지별 본문을 추출하지 못했습니다.")
     chunks = []
+    skipped_pages = []
     appendix = ""
     # 페이지를 먼저 나누어 인접한 쪽의 표·본문이 한 출처로 합쳐지지 않게 한다.
     for page_number, page in enumerate(pages, 1):
@@ -108,20 +131,27 @@ def kgmp_chunks(client: KordocClient, path: Path) -> tuple[list[dict], int]:
         parsed = client.parse_bytes(buffer.getvalue(), ocr=False, images=False, tables=True)
         parsed.raise_for_error()
         text = (parsed.markdown or "").strip()
-        if not text:
-            raise ValueError(f"KGMP {location}에서 본문을 추출하지 못했습니다.")
         title = re.search(r"(?m)^[# ]*(\[별표 [\d의]+\])(?:\s*\n+\s*| +)[# ]*([^\n]+)", text)
         if title and len(re.findall(r"(?m)^[# ]*\[별표 ", text)) == 1:
             appendix = re.sub(r"</?u>", "", " ".join(title.groups()))
         passages = list(pdf_passages(parsed.blocks))
         if not passages:
-            raise ValueError(f"KGMP {location}에서 인용할 본문을 찾을 수 없습니다.")
+            scanned = client.parse_bytes(buffer.getvalue(), ocr=True, images=False, tables=True)
+            scanned.raise_for_error()
+            passages = list(pdf_passages(scanned.blocks))
+        if not passages:
+            skipped_pages.append(str(page_number))
+            continue
         for index, (passage, heading, warning) in enumerate(passages, 1):
             chunks.append({
-                "id": f"KGMP-p{page_number}-s{index}", "kind": "KGMP",
+                "id": f"{prefix}-p{page_number}-s{index}", "kind": kind,
                 "source": source, "location": location, "heading": heading,
                 "scope": appendix, "text": passage, "warning": warning,
             })
+    if not chunks:
+        raise ValueError(f"{path.name}에서 인용할 본문을 찾을 수 없습니다.")
+    if skipped_pages:
+        print(f"{name} · 인용할 본문이 없는 쪽 {', '.join(skipped_pages)}")
     return chunks, len(pages)
 
 
@@ -146,18 +176,26 @@ def sop_chunks(path: Path):
 def build_corpus(client: KordocClient) -> None:
     paths = source_files()
     sources = fingerprints(paths)
-    kgmp, *sops = paths
-    chunks, page_count = kgmp_chunks(client, kgmp)
-    for path in sops:
-        chunks.extend(sop_chunks(path))
+    chunks = []
+    page_count = sop_count = 0
+    for path in paths:
+        if path.suffix == ".pdf":
+            passages, pages = kgmp_chunks(client, path)
+            chunks.extend(passages)
+            page_count += pages
+        elif path.suffix == ".md":
+            chunks.extend(sop_chunks(path))
+            sop_count += 1
+    if len({chunk["id"] for chunk in chunks}) != len(chunks):
+        raise ValueError("코퍼스에 중복 인용 ID가 있습니다.")
     if sources != fingerprints(source_files()):
         raise ValueError("파싱 중에 원문이 변경되었습니다. 다시 실행하세요.")
     CORPUS.parent.mkdir(exist_ok=True)
     with NamedTemporaryFile("w", encoding="utf-8", dir=CORPUS.parent, delete=False) as target:
         json.dump({"sources": sources, "chunks": chunks}, target, ensure_ascii=False)
     Path(target.name).replace(CORPUS)
-    print(f"CAPA 검색 자료 생성 · KGMP 본문 {page_count}쪽 · "
-          f"SOP {len(sops)}개 · 구절 {len(chunks)}개 · {CORPUS.relative_to(ROOT)}")
+    print(f"CAPA 검색 자료 생성 · PDF {page_count}쪽 · "
+          f"SOP {sop_count}개 · 구절 {len(chunks)}개 · {CORPUS.relative_to(ROOT)}")
 
 
 def main() -> None:

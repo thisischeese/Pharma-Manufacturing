@@ -22,7 +22,7 @@ def load_rca_handoff(notebook):
 
 
 def kgmp_chunk(chunk_id, text, *, scope="", heading="", **metadata):
-    return dict(id=chunk_id, kind="KGMP", source="고시.pdf", text=text,
+    return dict(id=chunk_id, kind="GMP 고시", source="고시.pdf", text=text,
                 scope=scope, heading=heading, **metadata)
 
 
@@ -182,9 +182,19 @@ class CorpusTests(unittest.TestCase):
         cls.addClassCleanup(capa_sources._load_index.cache_clear)
         cls.code = load_review_code()
         cls.addClassCleanup(cls.code["review_executor"].shutdown)
+        cls.source_kinds = set()
         cls.chunks_by_location = defaultdict(list)
         for chunk in json.loads(CORPUS.read_text(encoding="utf-8"))["chunks"]:
-            cls.chunks_by_location[chunk["location"]].append(chunk)
+            cls.source_kinds.add(chunk["kind"])
+            if chunk["kind"] == "GMP 고시":
+                cls.chunks_by_location[chunk["location"]].append(chunk)
+
+    def test_every_source_has_passages_with_unique_citation_ids(self):
+        corpus = json.loads(CORPUS.read_text(encoding="utf-8"))
+        chunks = corpus["chunks"]
+        sources = {p.relative_to(ROOT).as_posix() for p in capa_sources.source_files()}
+        self.assertEqual({c["source"] for c in chunks}, sources)
+        self.assertEqual(len({c["id"] for c in chunks}), len(chunks))
 
     def test_climate_record_query_finds_recording_instruction_in_top_five_sop_hits(self):
         hits = search_cause("작업장의 기온과 공기 중 수분을 측정한 내역이 없다.")
@@ -208,7 +218,7 @@ class CorpusTests(unittest.TestCase):
             key: "타정실 교대 시작 시 온도와 상대습도를 측정하고 환경 기록부에 적는다.",
         })[key]
         sources, _, _ = self.code["group_citation_sources"](hits)
-        self.assertEqual({hit["kind"] for hit in hits}, {"KGMP", "합성 SOP"})
+        self.assertEqual({hit["kind"] for hit in hits}, self.source_kinds)
         self.assertIn("환경 기록부", sources["SOP-FAC-005-3-s1"]["text"])
 
     def test_report_metadata_does_not_change_retrieval(self):
@@ -220,7 +230,7 @@ class CorpusTests(unittest.TestCase):
 
     def test_clause_context_retrieves_the_original_passage(self):
         hits = search_cause("주성분 제조업체 평가에서 발견된 결함에 필요한 시정 및 예방조치는 시행되어야 한다.")
-        regulations = [hit for hit in hits if hit["kind"] == "KGMP"]
+        regulations = [hit for hit in hits if hit["kind"] == "GMP 고시"]
         top_five = {hit["id"]: hit["text"] for hit in regulations[:5]}
         self.assertEqual(top_five.get("KGMP-p320-s10"), "필요한 시정 및 예방조치는 시행되어야 한다.", top_five)
 
@@ -269,12 +279,19 @@ class CorpusTests(unittest.TestCase):
         hits = retrieve_evidence(causes)["RC-MET-A"]
         self.assertTrue(any(h["source"].endswith("/SOP-TAB-001.md") and "초기 설정값" in h["location"]
                             for h in hits))
-        self.assertTrue(any(h["kind"] == "KGMP" for h in hits))
+        self.assertTrue(any(h["kind"] == "GMP 고시" for h in hits))
 
-    def test_weekly_feeder_change_is_only_a_proposal(self):
+    def test_weekly_feeder_change_is_held_after_support_review(self):
         report = {"code": 17, "process": "타정", "rc_verdict": self.code["rca"]["rc_verdict"][:1]}
 
         def respond(schema, prompt, payload, rejected=None):
+            if schema is self.code["SupportReview"]:
+                item, = payload
+                passage, = item["직접 인용 원문"]
+                self.assertIn("육안 점검에서 마모·흠집이 확인되면 교체한다.", passage["text"])
+                self.assertNotIn("매주", passage["text"])
+                self.assertEqual(item["조치"], "매주 피더를 교체한다.")
+                return schema(actions=[dict(cause_id="R1", code="CA", supported=False)])
             hits = payload["원인별 검색 구절"]["R1"]
             hit = next(h for h in hits if h["source"].endswith("/SOP-ENG-010.md") and "마모" in h["text"])
             basis = {"reason": "노후 부품 관리 검토", "sentence_ids": [hit["id"]]}
@@ -283,12 +300,10 @@ class CorpusTests(unittest.TestCase):
 
         with patch.dict(self.code, request_actions=respond):
             draft = self.code["generate_capa_draft"](report)
-        source, reason = draft.iloc[0]["CA 생성 근거"].split("RCA 기반 제안 이유:", 1)
-        self.assertIn("육안 점검에서 마모·흠집이 확인되면 교체한다.", source)
-        self.assertNotIn("매주", source)
-        self.assertNotIn("피더", source)
-        self.assertEqual(draft.iloc[0]["CA 초안"], "매주 피더를 교체한다.")
-        self.assertEqual(reason.strip(), "노후 부품 관리 검토")
+        self.assertEqual(draft.iloc[0]["CA 초안"], "제안 보류")
+        self.assertEqual(draft.iloc[0]["PA 초안"], "제안 보류")
+        self.assertIn("적용 범위", draft.iloc[0]["CA 생성 근거"])
+
 
 
 if __name__ == "__main__":

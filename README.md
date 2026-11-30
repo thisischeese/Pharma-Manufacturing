@@ -7,7 +7,7 @@ Lek
 |---|---|
 | `notebooks/EDA_Lek_yield.ipynb` | 수율 저하 시나리오 탐색 (EDA) |
 | `notebooks/RCA_Lek_yield_deviation.ipynb` | 수율 일탈 근본원인분석(RCA) — 제품 23 · 배치 790: 일탈 규격 → 5W1H → 일탈 발생보고서 → 6M → 5 Why → 통계 검정 → RCA 보고서 |
-| [RCA 원인별 CAPA 검토](notebooks/CAPA.ipynb) | Qdrant에서 KGMP와 합성 SOP를 검색해 CA·PA 초안 및 승인된 조치의 유효성 평가 근거를 조회 |
+| [RCA 원인별 CAPA 검토](notebooks/CAPA.ipynb) | Qdrant에서 고시·안내서와 합성 SOP를 검색해 CA·PA 초안 및 승인된 조치의 유효성 평가 근거를 조회 |
 
 ## uv 가상환경으로 노트북 실행
 
@@ -34,9 +34,9 @@ CAPA 노트북의 ‘RCA 입력’ 셀에 원인 판정 자료를 넣고 위에�
 
 ## Kordoc 검색 자료 생성과 테스트
 
-`notebooks/CAPA.ipynb`의 근거 검색은 프로젝트 `.env`의 `QDRANT_URL`과 `QDRANT_API_KEY`를 사용합니다. 첫 검색에서 KGMP와 합성 SOP의 구절, 출처, 임베딩을 Qdrant에 저장합니다. 최초 적재에는 컬렉션과 색인을 생성하고 포인트를 쓸 수 있는 키가 필요합니다. 같은 자료는 다음 실행에서 기존 컬렉션을 조회합니다. 원문을 갱신하고 검색 자료를 다시 빌드하면 변경된 구절에 맞춰 새 컬렉션을 사용합니다.
+`notebooks/CAPA.ipynb`의 근거 검색은 프로젝트 `.env`의 `QDRANT_URL`과 `QDRANT_API_KEY`를 사용합니다. 첫 검색에서 고시·안내서와 합성 SOP의 구절, 출처, 임베딩을 Qdrant에 저장합니다. 최초 적재에는 컬렉션과 색인을 생성하고 포인트를 쓸 수 있는 키가 필요합니다. 같은 자료는 다음 실행에서 기존 컬렉션을 조회합니다. 원문을 갱신하고 검색 자료를 다시 빌드하면 변경된 구절에 맞춰 새 컬렉션을 사용합니다.
 
-Node.js 20 이상과 npm이 설치된 환경에서 저장소 루트의 터미널로 실행합니다. 빌드 스크립트는 kordoc 엔진 4.22.0이 필요할 때 npm으로 자동 설치합니다.
+Node.js 20 이상과 npm이 설치된 환경에서 저장소 루트의 터미널로 실행합니다. 빌드 스크립트는 kordoc 엔진 4.22.0이 필요할 때 npm으로 자동 설치합니다. 이미지 페이지에서 인용할 본문이 추출되지 않으면 한국어 OCR을 실행하며, 첫 사용 시 모델을 내려받습니다.
 
 ```bash
 uv run --link-mode copy --script scripts/build_kordoc_corpus.py
