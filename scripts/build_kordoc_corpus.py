@@ -94,6 +94,8 @@ def benchmark(
 
 
 PDF_DOCUMENTS = {
+    "assign.pdf": ("MFDS-2026-74", "assign"),
+    "manifacture.pdf": ("KGMP", "manifacture"),
     "11.+설계기반+품질고도화(QbD)+도입대비를+위한+품질심사+안내서1.pdf":
         ("MFDS-QBD", "민원인 안내서"),
     "ICH+Q8+,Q9+및+Q10+가이드라인+질의응답집.pdf":

@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
 CORPUS = ROOT / ".cache/capa-kordoc-v5.json"
+LITERATURE_ALIASES = ("capa_literature", "capa_fulltext")
 BUILD_COMMAND = "uv run --link-mode copy --script scripts/build_kordoc_corpus.py"
 MODEL_ID = "intfloat/multilingual-e5-small"
 MODEL_REVISION = "614241f622f53c4eeff9890bdc4f31cfecc418b3"
@@ -32,8 +33,6 @@ def source_files():
     if not pdfs:
         raise FileNotFoundError("data/KGMP에서 PDF 원문을 찾을 수 없습니다.")
     sops = sorted((ROOT / "data/synthetic/sop").glob("*.md"))
-    if not sops:
-        raise FileNotFoundError("data/synthetic/sop에서 SOP 원문을 찾을 수 없습니다.")
     return [*pdfs, *sops]
 
 
@@ -195,17 +194,26 @@ def _qdrant_client():
     return QdrantClient(url=url, api_key=key, timeout=60)
 
 
-def _index_collection(chunks):
+def _document_filter(source):
+    if source.startswith("data/KGMP/"):
+        return "document_id", hashlib.sha256(source.encode()).hexdigest()[:24]
+    return "source", source
+
+
+def _index_collection(chunks, *, prefix="capa_passages_"):
     from qdrant_client import models
     from qdrant_client.http.exceptions import UnexpectedResponse
 
     # 같은 버전의 자료는 같은 포인트 ID를 사용해 중단된 적재를 재시도할 수 있다.
-    version = json.dumps([1, MODEL_ID, MODEL_REVISION, PASSAGE_PREFIX, chunks],
+    storage_version = 2 if any(c["source"].startswith("data/KGMP/") for c in chunks) else 1
+    version = json.dumps([storage_version, MODEL_ID, MODEL_REVISION, PASSAGE_PREFIX, chunks],
                          ensure_ascii=False, sort_keys=True).encode()
-    collection = "capa_passages_" + hashlib.sha256(version).hexdigest()[:24]
+    collection = prefix + hashlib.sha256(version).hexdigest()[:24]
     client = _qdrant_client()
     exists = client.collection_exists(collection)
     if exists and client.count(collection, exact=True).count == len(chunks):
+        if storage_version == 2 and "kind" not in client.get_collection(collection).payload_schema:
+            client.create_payload_index(collection, "kind", models.PayloadSchemaType.KEYWORD, wait=True)
         return collection
 
     vectors = _passage_embeddings(chunks)
@@ -216,10 +224,21 @@ def _index_collection(chunks):
         except UnexpectedResponse as error:
             if error.status_code != 409:
                 raise
-    client.create_payload_index(collection, "source", models.PayloadSchemaType.KEYWORD, wait=True)
-    points = (models.PointStruct(id=i, vector=vector.tolist(), payload=chunk)
-              for i, (chunk, vector) in enumerate(zip(chunks, vectors, strict=True)))
-    client.upload_points(collection, points, batch_size=64, wait=True)
+    filters = {source: _document_filter(source) for source in {c["source"] for c in chunks}}
+    fields = {field for field, _ in filters.values()}
+    if storage_version == 2:
+        fields.add("kind")
+    for field in sorted(fields):
+        client.create_payload_index(collection, field, models.PayloadSchemaType.KEYWORD, wait=True)
+
+    def points():
+        for i, (chunk, vector) in enumerate(zip(chunks, vectors, strict=True)):
+            payload = chunk.copy()
+            field, value = filters[payload.pop("source")]
+            payload[field] = value
+            yield models.PointStruct(id=i, vector=vector.tolist(), payload=payload)
+
+    client.upload_points(collection, points(), batch_size=64, wait=True)
     if client.count(collection, exact=True).count != len(chunks):
         raise RuntimeError(f"Qdrant 색인의 구절 수가 원문과 다릅니다. {collection}")
     return collection
@@ -228,22 +247,35 @@ def _index_collection(chunks):
 @lru_cache(maxsize=1)
 def _load_index(corpus_stamp, source_stamps):
     corpus = json.loads(CORPUS.read_text(encoding="utf-8"))
-    if corpus["sources"] != fingerprints(path for path, _, _ in source_stamps):
+    current = fingerprints(path for path, _, _ in source_stamps)
+    kgmp_only = all(path.startswith("data/KGMP/") for path in current)
+    expected = {path: digest for path, digest in corpus["sources"].items()
+                if not kgmp_only or path.startswith("data/KGMP/")}
+    if expected != current:
         raise ValueError(f"원문이 변경되었습니다. 검색 자료를 갱신하세요. {BUILD_COMMAND}")
-    mark_page_boundaries(corpus["chunks"])
-    chunks = list(search_passages(corpus["chunks"]))
-    sources = list(dict.fromkeys(chunk["source"] for chunk in chunks))
-    exact_matches = {}
-    for i, chunk in enumerate(chunks):
-        exact_matches.setdefault(chunk["text"], []).append(i)
-    return _index_collection(chunks), sources, exact_matches
+    chunks = [chunk for chunk in corpus["chunks"] if chunk["source"] in current]
+    mark_page_boundaries(chunks)
+    chunks = list(search_passages(chunks))
+    prefix = "capa_kgmp_" if kgmp_only else "capa_passages_"
+    collection = _index_collection(chunks, prefix=prefix)
+    publish_aliases(_qdrant_client(), {prefix.removesuffix("_"): collection})
+    return _search_index(collection, enumerate(chunks))
+
+
+def _search_index(collection, records):
+    sources = {}
+    matches = {}
+    for point_id, payload in records:
+        sources[payload["source"]] = None
+        matches.setdefault(payload["text"], []).append(point_id)
+    return collection, list(sources), matches
 
 
 def _query_passages(collection, sources, exact_ids, vector):
     from qdrant_client import models
 
-    filters = [(models.FieldCondition(key="source", match=models.MatchValue(value=source)), 5)
-               for source in sources]
+    filters = [(models.FieldCondition(key=field, match=models.MatchValue(value=value)), 5)
+               for field, value in map(_document_filter, sources)]
     # 일치 구절은 유사도 상위 5개 밖에도 있을 수 있다. 문서별 점수 보정 전에 모두 가져온다.
     if exact_ids:
         filters.append((models.HasIdCondition(has_id=exact_ids), len(exact_ids)))
@@ -258,10 +290,15 @@ def _rank_passages(collection, sources, exact_ids, exact_text, vector):
     results = _query_passages(collection, sources, exact_ids, vector)
     best_by_source = {source: result.points[0].score for source, result in zip(sources, results)
                       if result.points}
+    documents = {value: source for source in sources
+                 for field, value in [_document_filter(source)] if field == "document_id"}
     by_kind = {}
     for result in results:
         for point in result.points:
             chunk, score = point.payload, point.score
+            if "document_id" in chunk:
+                chunk = chunk.copy()
+                chunk["source"] = documents[chunk.pop("document_id")]
             if chunk["kind"] == "합성 SOP":
                 score = (score + best_by_source[chunk["source"]]) / 2
             rank = (chunk["text"] == exact_text, score, -point.id)
@@ -271,6 +308,43 @@ def _rank_passages(collection, sources, exact_ids, exact_text, vector):
         for _, chunk in nlargest(5, candidates.values(), key=itemgetter(0)):
             passages.append(dict(chunk, text=chunk["warning"] or chunk["text"]))
     return passages
+
+
+def collection_aliases(client):
+    return {entry.alias_name: entry.collection_name for entry in client.get_aliases().aliases}
+
+
+def publish_aliases(client, targets):
+    from qdrant_client import models
+
+    current = collection_aliases(client)
+    operations = []
+    for alias, collection in targets.items():
+        if current.get(alias) == collection:
+            continue
+        if alias in current:
+            operations.append(models.DeleteAliasOperation(delete_alias=models.DeleteAlias(alias_name=alias)))
+        if collection:
+            operations.append(models.CreateAliasOperation(create_alias=models.CreateAlias(
+                alias_name=alias, collection_name=collection)))
+    if operations:
+        client.update_collection_aliases(change_aliases_operations=operations)
+
+
+def collection_points(client, collection, fields):
+    offset = None
+    while True:
+        points, offset = client.scroll(collection, limit=256, offset=offset,
+                                       with_payload=fields, with_vectors=False)
+        yield from points
+        if offset is None:
+            return
+
+
+@lru_cache(maxsize=4)
+def _published_index(client, collection):
+    points = collection_points(client, collection, ["source", "text"])
+    return _search_index(collection, ((point.id, point.payload) for point in points))
 
 
 def _retrieve_queries(queries):
@@ -284,10 +358,16 @@ def _retrieve_queries(queries):
         stat = path.stat()
         source_stamps.append((path, stat.st_mtime_ns, stat.st_size))
     collection, sources, exact_matches = _load_index(CORPUS.stat().st_mtime_ns, tuple(source_stamps))
+    client = _qdrant_client()
+    published = collection_aliases(client)
+    indexes = [(collection, sources, exact_matches)]
+    indexes.extend(_published_index(client, published[name]) for name in LITERATURE_ALIASES if name in published)
     evidence = {}
     vectors = _encode([query.strip() for _, query, _ in queries], "query: ")
     for (key, _, exact_text), vector in zip(queries, vectors, strict=True):
-        evidence[key] = _rank_passages(collection, sources, exact_matches.get(exact_text, []), exact_text, vector)
+        evidence[key] = []
+        for collection, sources, matches in indexes:
+            evidence[key].extend(_rank_passages(collection, sources, matches.get(exact_text, []), exact_text, vector))
     return evidence
 
 

@@ -34,6 +34,12 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
     def setUpClass(cls):
         cells = notebook_code_cells()
         cls.code = load_review_code(cells)
+        cls.code["rca"] = {"rc_verdict": [
+            {"cause_id": "R1", "RC 판정": "채택", "근본원인 후보": "피더 교체 점검표에 정렬 확인 항목이 누락됨",
+             "검증 근거": "교체 기록과 점검표 대조"},
+            {"cause_id": "R2", "RC 판정": "채택", "근본원인 후보": "교대 인계 양식에 미해결 설비 이상 기록란이 없음",
+             "검증 근거": "교대 인계 양식 확인"},
+        ]}
         cls.start_review_cell = compile(cells["start-review"], f"{NOTEBOOK}#start-review", "exec")
         cls.addClassCleanup(cls.code["review_executor"].shutdown)
 
@@ -317,7 +323,8 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         retry_payload = self.model.call_args.args[2]
         self.assertEqual(retry_payload[1:], first_payload[1:])
         self.assertEqual(retry_payload[0], {**first_payload[0], "직전 인용 오류": [
-            first_payload[2]["평가용 검색 구절"][0]["인용 ID"], "warned-table"]})
+            first_payload[2]["평가용 검색 구절"][0]["인용 ID"], "warned-table"],
+            "허용 ID": [candidate["인용 ID"]]})
         self.assertIn("R1-doc", result.iloc[0]["생성 근거"])
         self.assertIn("교체 이력을 기록한다.", result.iloc[0]["평가 방법의 문서 근거"])
         self.assertIn("example.md · 3. 점검", result.iloc[0]["평가 방법의 문서 근거"])
@@ -414,6 +421,22 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "중복"):
             self.code["describe_approved_actions"](draft)
         self.model.assert_not_called()
+
+    def test_paper_can_support_context_but_cannot_be_a_direct_citation(self):
+        doc, = self.evidence(["R1"])["R1"]
+        paper = dict(doc, id="PMID-1", kind="논문 요약", heading="연구 제목",
+                     text="연구 요약", location="https://pubmed.ncbi.nlm.nih.gov/1/")
+        sources = {item["id"]: item for item in (doc, paper)}
+        for code in ("CA", "PA"):
+            basis = self.code["Basis"](reason="이력 확인", sentence_ids=[doc["id"]], reference_ids=[paper["id"]])
+            output = self.code["format_basis"](basis, sources, "R1", code)
+            for value in (paper["heading"], paper["text"], paper["location"]):
+                self.assertIn(value, output)
+            for field in ("sentence_ids", "criterion_sentence_ids"):
+                with self.assertRaises(self.code["CitationValidationError"]) as error:
+                    self.code["citation_lines"]([paper["id"]], sources, "R1", code, "조치", field, "", {})
+                self.assertEqual(error.exception.feedback["허용 ID"], [doc["id"]])
+                self.assertIn("참고자료로만", str(error.exception))
 
     def test_pa_reference_alone_holds_pa_but_keeps_supported_ca(self):
         def respond(*args):

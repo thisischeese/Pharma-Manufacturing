@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import numpy as np
 from qdrant_client import QdrantClient
+import upload_literature
 import capa_sources
 from capa_sources import CORPUS, ROOT, mark_page_boundaries, retrieve_evidence, search_passages
 from capa_passages import TABLE_WARNING, pdf_passages, table_rows
@@ -28,6 +29,52 @@ def kgmp_chunk(chunk_id, text, *, scope="", heading="", **metadata):
 
 def search_cause(text):
     return retrieve_evidence({"R1": {"근본원인 후보": text}})["R1"]
+
+
+class LiteratureTests(unittest.TestCase):
+    def test_cache_reparses_only_changed_files_and_recovers_from_corruption(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(upload_literature, "ROOT", root))
+        paths = [root / f"{i}.xml" for i in (1, 2)]
+        for path in paths:
+            path.write_text(f"<article><article-meta><article-id pub-id-type='pmid'>{path.stem}</article-id>"
+                            "</article-meta><body><sec><title>Methods</title><p>first</p></sec></body></article>")
+        with patch.object(upload_literature, "passages", wraps=upload_literature.passages) as parse:
+            for path in paths:
+                self.assertEqual(upload_literature.cached_passages(path), [["Methods", "first"]])
+            self.assertEqual(parse.call_count, 2)
+            paths[1].write_text(paths[1].read_text().replace("first", "other"))
+            self.assertEqual(upload_literature.cached_passages(paths[0]), [["Methods", "first"]])
+            self.assertEqual(upload_literature.cached_passages(paths[1]), [["Methods", "other"]])
+            self.assertEqual(parse.call_count, 3)
+            for cache in (root / ".cache/literature-passages").glob("*.json"):
+                cache.write_text("{")
+            self.assertEqual(upload_literature.cached_passages(paths[0]), [["Methods", "first"]])
+            self.assertEqual(parse.call_count, 4)
+
+    def test_indented_entries_preserve_the_full_index(self):
+        markdown = upload_literature.REFERENCES.read_text(encoding="utf-8")
+        indented = "\n".join("  " + line if line[:1].isdigit() else line for line in markdown.splitlines())
+        original = upload_literature.literature_chunks(markdown)
+        self.assertEqual(upload_literature.literature_chunks(indented), original)
+        self.assertEqual(len(original), sum(line[:1].isdigit() for line in markdown.splitlines()))
+
+    def test_invalid_entries_fail_before_indexing_with_file_and_line(self):
+        entry = "1. **제목** 요약 [PubMed 1](https://pubmed.ncbi.nlm.nih.gov/1/)"
+        for invalid in (entry.replace("/1/", "/2/"), entry.replace("요약", " "), entry.replace("제목", " "),
+                        entry.replace("1. **", "- **"), entry):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(ValueError, r"campaign164_references\.md:3"):
+                    upload_literature.literature_chunks("## 주제\n" + entry + "\n" + invalid)
+
+    def test_exact_match_collects_every_pmid_with_the_same_summary(self):
+        markdown = "\n".join(
+            f"{i}. **제목 {i}** 같은 요약 [PubMed {i}](https://pubmed.ncbi.nlm.nih.gov/{i}/)"
+            for i in (1, 2)
+        )
+        records = upload_literature.literature_chunks(markdown)
+        _, _, matches = capa_sources._search_index("test", enumerate(records))
+        self.assertEqual(matches["같은 요약"], [0, 1])
 
 
 class EmbeddingCacheTests(unittest.TestCase):
@@ -55,6 +102,20 @@ class EmbeddingCacheTests(unittest.TestCase):
 
 
 class QdrantIndexTests(unittest.TestCase):
+    def test_collection_points_reads_all_pages_with_only_requested_fields(self):
+        from qdrant_client import models
+
+        client = QdrantClient(":memory:")
+        self.addCleanup(client.close)
+        client.create_collection("pages", vectors_config=models.VectorParams(size=1, distance=models.Distance.COSINE))
+        client.upload_points("pages", (
+            models.PointStruct(id=i, vector=[1.0], payload={"pmid": str(i), "text": "본문"})
+            for i in range(257)
+        ))
+        points = list(capa_sources.collection_points(client, "pages", ["pmid"]))
+        self.assertEqual([point.payload for point in points], [{"pmid": str(i)} for i in range(257)])
+        self.assertTrue(all(point.vector is None for point in points))
+
     def test_partial_upload_resumes_and_complete_collection_is_reused(self):
         client = QdrantClient(":memory:")
         self.addCleanup(client.close)
@@ -180,13 +241,14 @@ class CorpusTests(unittest.TestCase):
         cls.enterClassContext(patch.object(capa_sources, "_qdrant_client", return_value=client))
         capa_sources._load_index.cache_clear()
         cls.addClassCleanup(capa_sources._load_index.cache_clear)
+        upload_literature.main()
         cls.code = load_review_code()
         cls.addClassCleanup(cls.code["review_executor"].shutdown)
         cls.source_kinds = set()
         cls.chunks_by_location = defaultdict(list)
         for chunk in json.loads(CORPUS.read_text(encoding="utf-8"))["chunks"]:
             cls.source_kinds.add(chunk["kind"])
-            if chunk["kind"] == "GMP 고시":
+            if chunk["kind"] == "manifacture":
                 cls.chunks_by_location[chunk["location"]].append(chunk)
 
     def test_every_source_has_passages_with_unique_citation_ids(self):
@@ -212,13 +274,32 @@ class CorpusTests(unittest.TestCase):
             self.assertEqual(capa_sources.retrieve_effectiveness_evidence({}), {})
             encode.assert_not_called()
 
+    def test_literature_summary_preserves_pubmed_source(self):
+        records = upload_literature.literature_chunks(upload_literature.REFERENCES.read_text(encoding="utf-8"))
+        record = records[0]
+        hits = [hit for hit in search_cause(record["text"]) if hit["kind"] == "논문 요약"]
+        self.assertEqual(hits[0], record)
+        self.assertEqual(record["location"], f"https://pubmed.ncbi.nlm.nih.gov/{record['pmid']}/")
+
+    def test_published_literature_is_searchable_without_local_references_or_upload(self):
+        search_cause("셋업 초기 설정값")
+        with patch.object(upload_literature, "REFERENCES", Path("/missing")), patch.object(
+            capa_sources, "_index_collection", side_effect=AssertionError("검색 중 재적재")
+        ):
+            results = search_cause("타정 중량 편차")
+        self.assertIn("논문 요약", {hit["kind"] for hit in results})
+
     def test_approved_environment_action_retrieves_its_observation_record(self):
         key = ("R1", "CA")
         hits = capa_sources.retrieve_effectiveness_evidence({
             key: "타정실 교대 시작 시 온도와 상대습도를 측정하고 환경 기록부에 적는다.",
         })[key]
         sources, _, _ = self.code["group_citation_sources"](hits)
-        self.assertEqual({hit["kind"] for hit in hits}, self.source_kinds)
+        expected = self.source_kinds | {"논문 요약"}
+        references = upload_literature.literature_chunks(upload_literature.REFERENCES.read_text(encoding="utf-8"))
+        if any(upload_literature.fulltext_files(references)):
+            expected.add("논문 본문")
+        self.assertEqual({hit["kind"] for hit in hits}, expected)
         self.assertIn("환경 기록부", sources["SOP-FAC-005-3-s1"]["text"])
 
     def test_report_metadata_does_not_change_retrieval(self):
@@ -230,7 +311,7 @@ class CorpusTests(unittest.TestCase):
 
     def test_clause_context_retrieves_the_original_passage(self):
         hits = search_cause("주성분 제조업체 평가에서 발견된 결함에 필요한 시정 및 예방조치는 시행되어야 한다.")
-        regulations = [hit for hit in hits if hit["kind"] == "GMP 고시"]
+        regulations = [hit for hit in hits if hit["kind"] == "manifacture"]
         top_five = {hit["id"]: hit["text"] for hit in regulations[:5]}
         self.assertEqual(top_five.get("KGMP-p320-s10"), "필요한 시정 및 예방조치는 시행되어야 한다.", top_five)
 
@@ -279,10 +360,22 @@ class CorpusTests(unittest.TestCase):
         hits = retrieve_evidence(causes)["RC-MET-A"]
         self.assertTrue(any(h["source"].endswith("/SOP-TAB-001.md") and "초기 설정값" in h["location"]
                             for h in hits))
-        self.assertTrue(any(h["kind"] == "GMP 고시" for h in hits))
+        self.assertTrue(any(h["kind"] == "manifacture" for h in hits))
+
+    def test_default_review_uses_campaign_164_deviation(self):
+        report = self.code["rca"]
+        self.assertEqual(report["case_key"], "product13_batch851")
+        self.assertIn("캠페인 164", report["observed_problem"])
+        causes = self.code["validated_causes"](report)
+        self.assertEqual(set(causes), {"RC-MET-A", "RC-MEA"})
+        request = self.code["prepare_draft_request"](report, causes)
+        for cause_id in causes:
+            self.assertTrue(request.payload["원인별 검색 구절"][cause_id])
 
     def test_weekly_feeder_change_is_held_after_support_review(self):
-        report = {"code": 17, "process": "타정", "rc_verdict": self.code["rca"]["rc_verdict"][:1]}
+        report = {"code": 17, "process": "타정", "rc_verdict": [
+            {"cause_id": "R1", "RC 판정": "채택", "근본원인 후보": "피더 교체 점검표에 정렬 확인 항목이 누락됨",
+             "검증 근거": "교체 기록과 점검표 대조"}]}
 
         def respond(schema, prompt, payload, rejected=None):
             if schema is self.code["SupportReview"]:
